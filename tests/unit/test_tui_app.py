@@ -43,6 +43,24 @@ def test_llm_tokens_accumulate_in_block() -> None:
     assert appended[0]._text == "Hello world"  # type: ignore[attr-defined]
 
 
+# 功能：重试改写只替换当前任务的半句话，保留同时输出的其他任务。
+# 设计：交错显示两个任务，在另一任务结束前后分别替换和追加，检查两个文本块。
+def test_llm_retry_replaces_partial_text() -> None:
+    app = MiniTuiApp("127.0.0.1", 9999)
+    appended: list[Widget] = []
+    app._append = appended.append  # type: ignore[method-assign]
+    app._handle_event({"type": "llm.token", "run_id": "a", "token": "partial"})
+    app._handle_event({"type": "llm.token", "run_id": "b", "token": "other"})
+    app._handle_event({"type": "llm.token", "run_id": "a", "token": "new", "replace": True})
+    app._handle_event({"type": "step.finished", "run_id": "b"})
+    app._handle_event({"type": "llm.token", "run_id": "a", "token": " answer"})
+    assert len(appended) == 2
+    assert isinstance(appended[0], LLMStreamBlock)
+    assert appended[0].content == "new answer"
+    assert isinstance(appended[1], LLMStreamBlock)
+    assert appended[1]._text == "other" and appended[1]._finalized
+
+
 # 功能：验证 LLMStreamBlock 结束时会把累积文本渲染为 Rich Markdown
 # 设计：直接调用 finalize_markdown，断言 renderable 类型，覆盖 Markdown polish 的核心行为
 def test_llm_block_finalize_renders_markdown() -> None:
@@ -52,7 +70,7 @@ def test_llm_block_finalize_renders_markdown() -> None:
     assert isinstance(block.content, Markdown)
 
 
-# 功能：验证非 token 事件后 _current_llm 被重置，下一个 token 开启新块
+# 功能：验证非 token 事件结束当前任务的文本块，下一个 token 开启新块
 # 设计：插入 step.started 中断流，验证之前的 block 被 finalize，之后的 llm.token 创建新 LLMStreamBlock
 def test_llm_block_resets_after_non_token_event() -> None:
     app = MiniTuiApp("127.0.0.1", 9999)

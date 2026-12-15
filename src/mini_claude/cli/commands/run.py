@@ -35,6 +35,9 @@ class StdoutPrinter:
             print(f"[step {event.get('step')}] planning...")
 
         elif t == "llm.token":
+            if event.get("replace"):
+                self._ensure_newline()
+                print("[retry] ", end="")
             print(event.get("token", ""), end="", flush=True)
             self._inline = True
 

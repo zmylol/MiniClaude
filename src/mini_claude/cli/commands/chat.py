@@ -31,6 +31,9 @@ class ChatPrinter:
     async def handle(self, event: dict[str, Any]) -> None:
         t = event.get("type", "")
         if t == "llm.token":
+            if event.get("replace"):
+                self._ensure_newline()
+                print("[retry] ", end="")
             print(event.get("token", ""), end="", flush=True)
             self._inline = True
         elif t == "tool.call_started":

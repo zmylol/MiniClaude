@@ -53,7 +53,8 @@ class AgentLoop:
                 StepStartedEvent(run_id=context.run_id, step=context.step, ts=_now())
             )
 
-            # [plan] call LLM — API errors terminate the run
+            # 413 重试会就地替换截图，调用前判断是否需要隐藏异常正文及异常链。
+            has_images = any(without_tool_images(msg) != msg for msg in context.messages)
             try:
                 response = await self._provider.chat(
                     messages=context.messages,
@@ -71,9 +72,12 @@ class AgentLoop:
             except asyncio.CancelledError:
                 context.mark_failed("cancelled")
                 raise
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "LLM call failed run_id=%s step=%d", context.run_id, context.step
+            except Exception as exc:
+                log.error(
+                    "LLM call failed run_id=%s step=%d error=%s status=%s request_id=%s",
+                    context.run_id, context.step, type(exc).__name__,
+                    getattr(exc, "status_code", None), getattr(exc, "request_id", None),
+                    exc_info=not has_images,
                 )
                 context.mark_failed("llm_error")
                 break

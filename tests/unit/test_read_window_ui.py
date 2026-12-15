@@ -28,6 +28,9 @@ async def test_read_window_approval_and_result(monkeypatch):
         assert title in approval.visual.plain
         assert "TextEdit" in approval.visual.plain
         assert "configured model" in approval.visual.plain
+        assert "Always allow" in approval.visual.plain
+        assert "all apps and windows" in approval.visual.plain
+        assert "future sessions" in approval.visual.plain
         await pilot.press("enter")
         await pilot.pause()
         client.send_command.assert_awaited_once_with(

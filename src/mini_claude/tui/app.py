@@ -61,11 +61,11 @@ class LLMStreamBlock(Static):
         self._text = ""
         self._finalized = False
 
-    # 追加一个 token 并刷新显示
-    def append_token(self, token: str) -> None:
+    # 追加流式文本，重试改写回答时替换先前的内容。
+    def append_token(self, token: str, *, replace: bool = False) -> None:
         if self._finalized:
             return
-        self._text += token
+        self._text = token if replace else self._text + token
         self.update(self._text)
 
     # 将累积文本渲染为 Markdown，供流式块结束后显示
@@ -512,7 +512,7 @@ class MiniTuiApp(App[None]):
         self._port = port
         self._replay_run_id = replay_run_id
         self._client: SocketClient | None = None
-        self._current_llm: LLMStreamBlock | None = None
+        self._llm_blocks: dict[str, LLMStreamBlock] = {}
         self._pending_tool_blocks: dict[str, ToolCallBlock] = {}
         self._pending_permission_blocks: dict[str, PermissionBlock] = {}
         self._session_id: str | None = None
@@ -712,12 +712,6 @@ class MiniTuiApp(App[None]):
         log_view.mount(widget)
         log_view.scroll_end(animate=False)
 
-    # 结束当前 LLM 流式块（下一个 token 将开启新块）
-    def _break_llm(self) -> None:
-        if self._current_llm is not None:
-            self._current_llm.finalize_markdown()
-        self._current_llm = None
-
     # 将选择控件挂载到 Screen 顶层（#prompt 之前），避免 VerticalScroll 争抢焦点
     def _mount_permission_select(self, select: PermissionSelect) -> None:
         self.mount(select, before="#prompt")
@@ -833,7 +827,9 @@ class MiniTuiApp(App[None]):
                     prompt.disabled = True
                     prompt.read_only = False
                     prompt.border_title = "disconnected, retrying..."
-                self._break_llm()
+                for block in self._llm_blocks.values():
+                    block.finalize_markdown()
+                self._llm_blocks.clear()
                 await client.close()
 
             self._update_header("disconnected")
@@ -849,17 +845,22 @@ class MiniTuiApp(App[None]):
     # 实际的事件路由逻辑
     def _handle_event_inner(self, event: dict[str, Any]) -> None:
         t = event.get("type", "")
+        run_id = event.get("run_id", "")
 
         if t == "llm.token":
             token = event.get("token", "")
-            if self._current_llm is None:
+            llm_block = self._llm_blocks.get(run_id)
+            if llm_block is None:
                 llm_block = LLMStreamBlock()
                 self._append(llm_block)
-                self._current_llm = llm_block
-            self._current_llm.append_token(token)
+                self._llm_blocks[run_id] = llm_block
+            llm_block.append_token(token, replace=event.get("replace", False))
             return
 
-        self._break_llm()
+        # 各个任务的事件可能交错，重试和结束只影响对应的文本块。
+        llm_block = self._llm_blocks.pop(run_id, None)
+        if llm_block is not None:
+            llm_block.finalize_markdown()
 
         if t == "session.waiting_for_input":
             self._busy = False
@@ -881,7 +882,6 @@ class MiniTuiApp(App[None]):
             self._update_header("disconnected")
 
         elif t == "run.started":
-            run_id = event.get("run_id", "")
             goal = event.get("goal", "")
             self._append(Static(
                 Text.assemble(
@@ -901,7 +901,6 @@ class MiniTuiApp(App[None]):
             ))
 
         elif t == "subagent.started":
-            run_id = event.get("run_id", "")
             description = event.get("description", "")
             self._subagent_run_ids[run_id] = description
             self._subagent_start_times[run_id] = time.monotonic()
@@ -912,7 +911,6 @@ class MiniTuiApp(App[None]):
             ))
 
         elif t == "subagent.finished":
-            run_id = event.get("run_id", "")
             status = event.get("status", "")
             description = self._subagent_run_ids.pop(run_id, event.get("description", ""))
             start = self._subagent_start_times.pop(run_id, None)
@@ -930,7 +928,6 @@ class MiniTuiApp(App[None]):
                 ))
 
         elif t == "step.started":
-            run_id = event.get("run_id", "")
             if run_id in self._subagent_run_ids:
                 return
             step = event.get("step", "")
@@ -943,7 +940,6 @@ class MiniTuiApp(App[None]):
             tool_use_id = str(event.get("tool_use_id", ""))
             tool_name = str(event.get("tool_name", ""))
             params = event.get("params") or {}
-            run_id = event.get("run_id", "")
             tc_block = ToolCallBlock(tool_name, params)
             if run_id in self._subagent_run_ids:
                 tc_block.styles.padding = (0, 2, 0, 6)
@@ -983,7 +979,6 @@ class MiniTuiApp(App[None]):
                 ))
 
         elif t == "llm.usage":
-            run_id = event.get("run_id", "")
             if run_id in self._subagent_run_ids:
                 return
             pct = float(event.get("context_pct") or 0.0)

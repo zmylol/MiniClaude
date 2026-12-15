@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 from copy import deepcopy
+from io import BytesIO
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from PIL import Image
 from pydantic import BaseModel
 
 from mini_claude.core.bus.events import ToolCallFinishedEvent
@@ -143,9 +146,44 @@ async def test_oversize_mcp_response_is_not_retried(
     assert "private" not in caplog.text
 
 
-# 功能：拦截接口不接受的图片类型和无效编码，错误说明中不带原始数据。
-# 设计：模拟含不支持的 MIME 或错误 Base64 的 MCP 图片，检查其错误返回。
-@pytest.mark.parametrize("mime,data", [("image/svg+xml", "AAAA"), ("image/png", "@@@")])
+# 为 MCP 返回值生成单行图片，允许用超宽图验证尺寸限制。
+def _image_bytes(fmt: str, width: int = 1) -> bytes:
+    output = BytesIO()
+    Image.new("RGB", (width, 1)).save(output, format=fmt)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "JPEG", "GIF", "WEBP"])
+@pytest.mark.parametrize("truncated", [False, True])
+# 功能：合法图片保留原始字节，截断的图片只能返回工具错误。
+# 设计：四种格式分别移除最后一字节，覆盖仅检查文件头时容易遗漏的损坏。
+async def test_mcp_image_integrity(monkeypatch: pytest.MonkeyPatch, fmt: str, truncated: bool) -> None:
+    client = McpClient()
+    raw = _image_bytes(fmt)
+    data = base64.b64encode(raw[:-1] if truncated else raw).decode()
+    mime = "image/" + fmt.lower()
+    monkeypatch.setattr(client, "_call", AsyncMock(return_value={
+        "content": [{"type": "image", "mimeType": mime, "data": data}],
+    }))
+    result = await McpTool(client, "test", McpToolDef("capture", "")).invoke({})
+    if truncated:
+        assert result.is_error and result.error_type == "tool_error"
+        assert result.content_blocks is None and data not in result.content
+    else:
+        assert not result.is_error
+        assert result.content_blocks[0]["source"]["data"] == data
+
+
+@pytest.mark.parametrize("mime,data", [
+    ("image/svg+xml", "AAAA"),
+    ("image/png", "@@@"),
+    ("image/png", "AAAA"),
+    ("image/jpeg", base64.b64encode(_image_bytes("PNG")).decode()),
+    ("image/png", base64.b64encode(_image_bytes("PNG", 8193)).decode()),
+    ("image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF1sAAAAASUVORK5CYII="),
+], ids=["unsupported", "invalid-base64", "not-image", "wrong-mime", "oversized", "bad-png-checksum"])
+# 功能：拦截无效编码、损坏数据或声明格式不符的图片，错误说明中不带原始数据。
+# 设计：通过 MCP 工具入口分别测试各种无效响应，确保错误不会被归类为可重试。
 async def test_invalid_mcp_image_is_a_tool_error(
     monkeypatch: pytest.MonkeyPatch, mime: str, data: str
 ) -> None:
@@ -155,6 +193,7 @@ async def test_invalid_mcp_image_is_a_tool_error(
     }))
     result = await McpTool(client, "test", McpToolDef("capture", "")).invoke({})
     assert result.is_error and result.error_type == "tool_error"
+    assert result.content_blocks is None
     assert data not in result.content
 
 
@@ -169,7 +208,7 @@ async def test_image_reaches_next_model_step_and_events_only_show_summary(
     registry = ToolRegistry()
     registry.register(tool)
     # Both observations contain a PNG plus companion text in wire order.
-    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF1sAAAAASUVORK5CYII="
+    png = base64.b64encode(_image_bytes("PNG")).decode()
     parts = [
         {"type": "text", "text": "window title"},
         {"type": "image", "mimeType": "image/png", "data": png},

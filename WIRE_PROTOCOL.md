@@ -1195,6 +1195,7 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 | `type` | `string` | no |
 | `run_id` | `string` | yes |
 | `token` | `string` | yes |
+| `replace` | `boolean` | no |
 | `ts` | `string` | yes |
 
 ```json
@@ -1213,6 +1214,12 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
     "token": {
       "title": "Token",
       "type": "string"
+    },
+    "replace": {
+      "default": false,
+      "description": "Replace this run's current reply on retry instead of appending",
+      "title": "Replace",
+      "type": "boolean"
     },
     "ts": {
       "title": "Ts",

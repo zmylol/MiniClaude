@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Discriminator
+from pydantic import BaseModel, Discriminator, Field
 
 
 class CoreStartedEvent(BaseModel):
@@ -77,6 +77,9 @@ class LlmTokenEvent(BaseModel):
     type: Literal["llm.token"] = "llm.token"
     run_id: str
     token: str
+    replace: bool = Field(
+        False, description="Replace this run's current reply on retry instead of appending"
+    )
     ts: str
 
 

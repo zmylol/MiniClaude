@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from mini_claude.cli.commands.chat import ChatPrinter
 from mini_claude.cli.commands.run import StdoutPrinter
 
 
@@ -42,6 +43,17 @@ async def test_llm_token_inline_then_newline_on_next_event(
     out = capsys.readouterr().out
     assert "hello" in out
     assert "[step 2]" in out
+
+
+@pytest.mark.parametrize("printer_type", [ChatPrinter, StdoutPrinter])
+# 功能：命令行用独立行标识重试改写的回答，避免拼接两段互相矛盾的文字。
+# 设计：分别向多轮和单次任务发送相同的替换事件，检查输出行和后续分块。
+async def test_retry_prints_revised_answer_on_new_line(printer_type, capsys) -> None:
+    printer = printer_type()
+    await printer.handle({"type": "llm.token", "token": "partial"})
+    await printer.handle({"type": "llm.token", "token": "new", "replace": True})
+    await printer.handle({"type": "llm.token", "token": " answer"})
+    assert capsys.readouterr().out == "partial\n[retry] new answer"
 
 
 # 功能：验证 tool.call_started 打印工具名和 JSON 序列化的 params

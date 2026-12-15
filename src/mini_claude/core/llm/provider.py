@@ -93,15 +93,27 @@ class AnthropicProvider:
             kwargs["tools"] = tools
 
         retry_delays = iter(_STREAM_RETRY_DELAYS)
-        publish_tokens = True
+        displayed = ""
         while True:
             text_parts: list[str] = []
+            matched = 0
             try:
                 async with self._client.messages.stream(**kwargs) as stream:
                     async for text in stream.text_stream:
-                        if publish_tokens:
-                            await bus.publish(LlmTokenEvent(run_id=run_id, token=text, ts=_now()))
                         text_parts.append(text)
+                        replace = False
+                        if displayed:
+                            # 重连会从头生成，跳过已显示的前缀，分块边界可能与上次不同。
+                            if displayed.startswith(text, matched):
+                                matched += len(text)
+                                continue
+                            current = "".join(text_parts)
+                            replace = not current.startswith(displayed)
+                            text = current.removeprefix(displayed)
+                            displayed = ""
+                        await bus.publish(
+                            LlmTokenEvent(run_id=run_id, token=text, replace=replace, ts=_now())
+                        )
                     final_message = await stream.get_final_message()
                 break
             except anthropic.APIStatusError as exc:
@@ -122,13 +134,16 @@ class AnthropicProvider:
                     raise
                 log.warning(
                     "stream dropped run_id=%s step=%d: %s — retrying in %.0fs",
-                    run_id, step, exc, delay,
+                    run_id, step, type(exc).__name__, delay,
                 )
-                # 首个 token 之前断连时，重连后的回答仍需流式显示。
-                if text_parts:
-                    publish_tokens = False
                 await asyncio.sleep(delay)
+            # 重放途中再次断流时，保留之前已经显示的较长前缀。
+            displayed = displayed or "".join(text_parts)
 
+        reply = "".join(text_parts)
+        if displayed and reply != displayed:
+            # 重试只返回了原回答的前半段或没有文字，清除多余的旧内容。
+            await bus.publish(LlmTokenEvent(run_id=run_id, token=reply, replace=True, ts=_now()))
         usage = final_message.usage
         cache_read: int = getattr(usage, "cache_read_input_tokens", 0) or 0
         cache_create: int = getattr(usage, "cache_creation_input_tokens", 0) or 0
@@ -160,7 +175,7 @@ class AnthropicProvider:
         return LlmResponse(
             stop_reason=final_message.stop_reason or "end_turn",
             tool_calls=tool_calls,
-            text="".join(text_parts),
+            text=reply,
             thinking_blocks=thinking_blocks,
             usage=UsageStats(
                 input_tokens=usage.input_tokens,

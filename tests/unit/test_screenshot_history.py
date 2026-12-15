@@ -1,3 +1,4 @@
+import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -5,10 +6,18 @@ from textwrap import dedent
 from typing import Any
 from unittest.mock import AsyncMock
 
+import anthropic
+import httpx
+import pytest
+
 from mini_claude.core.compact.compactor import Compactor
+from mini_claude.core.context import ExecutionContext
 from mini_claude.core.events.bus import EventBus
+from mini_claude.core.llm.provider import AnthropicProvider
 from mini_claude.core.llm.types import LlmResponse
+from mini_claude.core.loop import AgentLoop
 from mini_claude.core.session.store import SessionStore
+from mini_claude.core.tools.registry import ToolRegistry
 from mini_claude.core.trace.provider import TracingProvider
 from mini_claude.core.trace.writer import TraceWriter
 
@@ -62,6 +71,39 @@ async def test_screenshot_is_live_only(tmp_path: Path) -> None:
         assert caption not in output
         assert "plain result" in output
     assert messages[0]["content"][0]["content"] == blocks
+
+
+@pytest.mark.parametrize("statuses", [(400,), (413, 400)])
+# 功能：模型拒绝图片时保留排错信息，日志不包含响应中回显的原图。
+# 设计：让真实 SDK 处理模拟错误，同时覆盖 413 去图重试后仍返回原请求数据的情况。
+async def test_image_error_log_omits_response_body(
+    statuses: tuple[int, ...], caplog: pytest.LogCaptureFixture,
+) -> None:
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg=="
+    context = ExecutionContext("image-run", "Read a window", max_steps=1)
+    context.add_tool_result("shot", [{
+        "type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png},
+    }])
+    replies = iter(statuses)
+
+    # 模拟网关在错误详情中回显首次请求携带的截图。
+    def reject(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            next(replies), headers={"request-id": "req_test"},
+            json={"detail": [{"input": png}]},
+        )
+
+    caplog.set_level(logging.INFO)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(reject))
+    async with anthropic.AsyncAnthropic(api_key="test-only", http_client=client) as sdk:
+        provider = AnthropicProvider("fixture", client=sdk)
+        await AgentLoop(provider, ToolRegistry(), EventBus()).run(context)
+
+    assert context.reason == "llm_error"
+    assert png not in caplog.text
+    assert "run_id=image-run step=1" in caplog.text
+    assert "BadRequestError" in caplog.text and "status=400" in caplog.text
+    assert "request_id=req_test" in caplog.text
 
 
 # 功能：验证应用调试日志启用时，SDK 请求体不会出现在终端和日志文件

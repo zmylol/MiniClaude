@@ -5,7 +5,10 @@ import base64
 import json
 import logging
 from dataclasses import dataclass, field
+from io import BytesIO
 from typing import Any
+
+from PIL import Image
 
 from mini_claude.core.tools.base import ToolContent
 
@@ -19,6 +22,27 @@ class McpServerUnavailableError(Exception):
 class McpToolError(Exception):
     """MCP server 返回的应用层错误（连接正常，但工具调用失败）"""
     pass
+
+
+# 按声明格式校验图片和像素数据，避免将原始内容或解码器异常传给模型。
+def _validate_image(media_type: str, data: str) -> None:
+    fmt = media_type.removeprefix("image/").upper()
+    try:
+        raw = base64.b64decode(data, validate=True)
+        # Pillow 可以读取尾块不完整的 PNG 或 GIF，需要单独检查结束标记。
+        if fmt == "PNG":
+            if not raw.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"):
+                raise ValueError
+            with Image.open(BytesIO(raw), formats=("PNG",)) as image:
+                image.verify()
+        if fmt == "GIF" and not raw.endswith(b"\x00;"):
+            raise ValueError
+        with Image.open(BytesIO(raw), formats=(fmt,)) as image:
+            if max(image.size) > 8192:
+                raise McpToolError("image exceeds the 8192 pixel limit")
+            image.load()
+    except (OSError, ValueError, SyntaxError, LookupError, EOFError, Image.DecompressionBombError):
+        raise McpToolError("invalid or mismatched image data") from None
 
 
 @dataclass
@@ -118,10 +142,7 @@ class McpClient:
                     raise McpToolError("unsupported image MIME type")
                 if not isinstance(data, str) or not data:
                     raise McpToolError("missing base64 image data")
-                try:
-                    base64.b64decode(data, validate=True)
-                except ValueError as exc:
-                    raise McpToolError("invalid base64 image data") from exc
+                await asyncio.to_thread(_validate_image, media_type, data)
                 parts.append({
                     "type": "image",
                     "source": {"type": "base64", "media_type": media_type, "data": data},

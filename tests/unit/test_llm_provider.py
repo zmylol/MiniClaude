@@ -280,3 +280,31 @@ async def test_image_fallback_streams_after_connection_failure(monkeypatch: pyte
     result, events = await _chat(provider, _image_batch())
     tokens = [event.token for event in events if isinstance(event, LlmTokenEvent)]
     assert "".join(tokens) == result.text == "Try again."
+
+
+@pytest.mark.parametrize("reply", [
+    ["窗", "口显示 12", "34"], ["重新读取", "成功"], ["窗口"], [],
+])
+# 功能：半途断流后，终端和历史均得到完整的重试回答，不重复已显示的前缀。
+# 设计：模拟跨分块重放、改写、缩短和转为无文字响应，第二次断流发生在重放途中。
+async def test_retry_after_partial_output(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, reply: list[str],
+) -> None:
+    provider, client = _make_provider()
+    monkeypatch.setattr("mini_claude.core.llm.provider.asyncio.sleep", AsyncMock())
+    first = FakeStream(["窗口", "显示"], _make_final())
+    second = FakeStream(["窗"], _make_final())
+    for stream in (first, second):
+        stream.get_final_message = AsyncMock(side_effect=httpx.ReadError("private-body"))
+    client.messages.stream.side_effect = [first, second, FakeStream(reply, _make_final())]
+
+    result, events = await _chat(provider, _image_batch())
+    tokens = [event for event in events if isinstance(event, LlmTokenEvent)]
+    assert [event.token for event in tokens[:2]] == ["窗口", "显示"]
+    visible = ""
+    for event in tokens:
+        visible = event.token if event.replace else visible + event.token
+    assert visible == result.text == "".join(reply)
+    if visible.startswith("窗口显示"):
+        assert [event.token for event in tokens[2:]] == [" 12", "34"]
+    assert "private-body" not in caplog.text
