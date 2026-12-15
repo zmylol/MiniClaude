@@ -6,9 +6,8 @@ import logging
 import time
 from typing import Any
 
-log = logging.getLogger(__name__)
-
 from rich.markdown import Markdown
+from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -21,6 +20,8 @@ from textual.widgets import Label, Static, TextArea
 from mini_claude.core.config import MiniConfig
 from mini_claude.core.skills.loader import SkillLoader
 from mini_claude.core.transport.socket_client import IpcError, SocketClient
+
+log = logging.getLogger(__name__)
 
 
 def _preview(s: str, n: int) -> str:
@@ -56,7 +57,7 @@ class LLMStreamBlock(Static):
 
     # 初始化为空文本块
     def __init__(self) -> None:
-        super().__init__("")
+        super().__init__("", markup=False)
         self._text = ""
         self._finalized = False
 
@@ -102,19 +103,21 @@ class ToolCallBlock(Widget):
         yield Static("", classes="detail")
 
     # 生成摘要行文本
-    def _summary(self) -> str:
+    def _summary(self) -> Text:
         if self._tool_name == "note_save" and self._finished and not self._is_error:
-            return f"  [green]remembered[/green]  [dim]{self._elapsed_ms}ms[/dim]"
+            return Text.assemble(("  remembered", "green"), (f"  {self._elapsed_ms}ms", "dim"))
 
         params_pre = _param_summary(self._tool_name, self._params)
-        line = f"  [dim]tool[/dim] [bold]{self._tool_name}[/bold]"
+        line = Text.assemble(("  tool ", "dim"), (self._tool_name, "bold"))
         if params_pre:
-            line += f"  [dim]{params_pre}[/dim]"
+            line.append(f"  {params_pre}", "dim")
         if self._finished:
             color = "red" if self._is_error else "green"
             status = "failed" if self._is_error else "done"
-            hint = "  [dim](click to expand)[/dim]" if self._output else ""
-            line += f"  [{color}]{status}[/{color}]  [dim]{self._elapsed_ms}ms[/dim]{hint}"
+            line.append(f"  {status}", color)
+            line.append(f"  {self._elapsed_ms}ms", "dim")
+            if self._output:
+                line.append("  (click to expand)", "dim")
         return line
 
     # 工具调用完成时更新结果并刷新摘要（widget 未挂载时跳过 DOM 更新）
@@ -134,11 +137,11 @@ class ToolCallBlock(Widget):
             self.remove_class("expanded")
         else:
             detail = self.query_one(".detail", Static)
-            detail.update(
-                f"[dim]params[/dim]\n{self._params_full}\n\n"
-                f"[dim]output[/dim]\n{self._output}\n\n"
-                f"[dim]elapsed:[/dim] {self._elapsed_ms}ms"
-            )
+            detail.update(Text.assemble(
+                ("params\n", "dim"), self._params_full,
+                ("\n\noutput\n", "dim"), self._output,
+                ("\n\nelapsed: ", "dim"), f"{self._elapsed_ms}ms",
+            ))
             self.add_class("expanded")
 
 
@@ -273,11 +276,14 @@ class PermissionBlock(Static):
         self._tool_name = tool_name
         self._param_preview = param_preview
         self._resolved = False
-        super().__init__(self._pending_text(), classes="log-line")
+        super().__init__(self._approval_line("? permission", "bold red"), classes="log-line")
 
-    def _pending_text(self) -> str:
-        preview = f"  [dim]{self._param_preview}[/dim]" if self._param_preview else ""
-        return f"[bold red]? permission[/bold red]  [bold]{self._tool_name}[/bold]{preview}"
+    # 把工具名称和审批目标按原文展示，保留窗口标题中的括号和标记。
+    def _approval_line(self, heading: str, style: str) -> Text:
+        line = Text.assemble((heading, style), ("  " + self._tool_name, "bold"))
+        if self._param_preview:
+            line.append("  " + self._param_preview, "dim")
+        return line
 
     # 将块收缩为单行摘要并发布 Resolved 消息
     def _resolve(self, decision: str) -> None:
@@ -285,12 +291,10 @@ class PermissionBlock(Static):
             return
         self._resolved = True
         allowed = decision in ("allow_once", "always_allow")
-        icon = "[bold green]✓[/bold green]" if allowed else "[bold red]✗[/bold red]"
+        heading = "✓ permission" if allowed else "✗ permission"
         label = self._LABEL_MAP.get(decision, decision)
-        preview = f"  [dim]{self._param_preview}[/dim]" if self._param_preview else ""
-        self.update(
-            f"{icon} permission  [bold]{self._tool_name}[/bold]{preview}  [dim]{label}[/dim]"
-        )
+        line = self._approval_line(heading, "bold green" if allowed else "bold red")
+        self.update(line.append("  " + label, "dim"))
         self.post_message(self.Resolved(self, decision))
 
 
@@ -630,7 +634,7 @@ class MiniTuiApp(App[None]):
         prompt.disabled = True
         prompt.read_only = False
         prompt.border_title = "agent is working..."
-        self._append(Static(f"[bold]>[/bold] {content}", classes="user-turn"))
+        self._append(Static(Text.assemble(("> ", "bold"), content), classes="user-turn"))
         self._update_header("running")
         self.run_worker(self._do_send_message(content), name="send_message", exclusive=False)
 
@@ -880,7 +884,9 @@ class MiniTuiApp(App[None]):
             run_id = event.get("run_id", "")
             goal = event.get("goal", "")
             self._append(Static(
-                f"[dim]run[/dim]  [cyan]{run_id}[/cyan]  [dim]{_preview(goal, 96)}[/dim]",
+                Text.assemble(
+                    ("run  ", "dim"), (run_id, "cyan"), ("  " + _preview(goal, 96), "dim")
+                ),
                 classes="run-header",
             ))
 

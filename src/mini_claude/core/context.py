@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from mini_claude.core.tools.base import ToolContent
+
 
 @dataclass
 class ExecutionContext:
@@ -20,6 +22,7 @@ class ExecutionContext:
     result: str = ""
     # skill 或 subagent 角色可覆盖默认 system prompt
     system_prompt_override: str | None = None
+    history_compacted: bool = False
 
     # 初始化消息历史，优先使用 session 完整回放内容
     def __post_init__(self) -> None:
@@ -49,7 +52,7 @@ class ExecutionContext:
 
     # 将工具调用结果追加为 user 消息；同一步的多个结果共享同一条消息
     def add_tool_result(
-        self, tool_use_id: str, content: str, is_error: bool = False
+        self, tool_use_id: str, content: ToolContent, is_error: bool = False
     ) -> None:
         block: dict[str, Any] = {
             "type": "tool_result",

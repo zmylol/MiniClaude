@@ -2,8 +2,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from mini_claude.core.mcp.client import McpClient, McpServerUnavailableError, McpToolDef, McpToolError
-from mini_claude.core.tools.base import BaseTool, ToolResult
+from mini_claude.core.mcp.client import (
+    McpClient,
+    McpServerUnavailableError,
+    McpToolDef,
+    McpToolError,
+)
+from mini_claude.core.tools.base import BaseTool, ToolResult, image_summary
 
 
 # 将 MCP 工具包装为 BaseTool，使 ToolRegistry 可透明调用
@@ -24,7 +29,9 @@ class McpTool(BaseTool):
     # 调用 MCP server 上的工具，连接不可用或工具执行失败时返回 is_error=True
     async def invoke(self, params: dict[str, object]) -> ToolResult:
         try:
-            content = await self._client.call_tool(self._tool_def.name, dict(params))
+            content = await self._client.call_tool(self._tool_def.name, params)
+            if isinstance(content, list):
+                return ToolResult(content=image_summary(content), content_blocks=content)
             return ToolResult(content=content)
         except McpServerUnavailableError as exc:
             return ToolResult(
@@ -36,7 +43,7 @@ class McpTool(BaseTool):
             return ToolResult(
                 content=f"mcp tool '{self.name}' error: {exc}",
                 is_error=True,
-                error_type="runtime_error",
+                error_type="tool_error",
             )
         except Exception as exc:
             return ToolResult(

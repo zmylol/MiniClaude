@@ -7,6 +7,7 @@ from typing import Any
 
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.base import LLMProvider
+from mini_claude.core.llm.messages import without_tool_images
 from mini_claude.core.llm.types import LlmResponse
 from mini_claude.core.trace.record import TraceRecord
 from mini_claude.core.trace.writer import TraceWriter
@@ -17,7 +18,7 @@ def _now() -> str:
 
 
 class TracingProvider:
-    # 包裹真实 LLMProvider，在每次 chat() 调用前后向 TraceWriter 写入完整 API I/O 记录
+    # 包裹真实 LLMProvider，记录 API 调用与响应；请求中的工具图片仅记录摘要
     def __init__(
         self,
         inner: LLMProvider,
@@ -42,7 +43,11 @@ class TracingProvider:
     ) -> LlmResponse:
         call_data: dict[str, Any]
         if self._include_payload:
-            call_data = {"messages": messages, "tool_schemas": tool_schemas, "system": system}
+            call_data = {
+                "messages": [without_tool_images(msg) for msg in messages],
+                "tool_schemas": tool_schemas,
+                "system": system,
+            }
         else:
             call_data = {
                 "message_count": len(messages),

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from copy import deepcopy
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
+import anthropic
+import httpx
 import pytest
 from pydantic import BaseModel
 
+from mini_claude.core.bus.events import LlmTokenEvent
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.provider import AnthropicProvider
 from mini_claude.core.llm.types import LlmResponse
@@ -201,3 +206,77 @@ async def test_no_tokens_when_response_is_empty() -> None:
     tokens = [e for e in events if e.type == "llm.token"]  # type: ignore[attr-defined]
     assert tokens == []
     assert result.text == ""
+
+
+# 构造带普通文字和两次读屏调用的工具结果批次。
+def _image_batch() -> list[dict[str, Any]]:
+    png = {"type": "image", "source": {
+        "type": "base64", "media_type": "image/png",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+    }}
+    return [{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "a", "content": [png]},
+        {"type": "tool_result", "tool_use_id": "b", "content": "plain result"},
+        {"type": "tool_result", "tool_use_id": "c", "content": [png]},
+    ]}]
+
+
+# 按 SDK 实际的异常类型构造 HTTP 拒绝响应。
+def _status_error(status: int) -> anthropic.APIStatusError:
+    response = httpx.Response(status, request=httpx.Request("POST", "https://example.test"))
+    return anthropic.APIStatusError("fixture", response=response, body=None)
+
+
+# 功能：截图请求过大时，模型收到相关工具错误，终端照常显示恢复后的回答。
+# 设计：保存每次请求的副本，验证两个图片调用 ID、普通结果、会话状态和流式事件。
+async def test_oversize_image_batch_recovers_with_tool_errors() -> None:
+    messages = _image_batch()
+    requests: list[list[dict[str, Any]]] = []
+
+    # 首次提交返回真实的 413 异常，重试时给出普通模型响应。
+    def reject_then_reply(**kwargs: Any) -> FakeStream:
+        requests.append(deepcopy(kwargs["messages"]))
+        if len(requests) == 1:
+            raise _status_error(413)
+        return FakeStream(["Resize the window."], _make_final())
+
+    provider, client = _make_provider()
+    client.messages.stream.side_effect = reject_then_reply
+    result, events = await _chat(provider, messages)
+    assert requests[0] == _image_batch()
+    assert len(requests) == 2
+    recovered = requests[1][-1]["content"]
+    assert [b["tool_use_id"] for b in recovered] == ["a", "b", "c"]
+    assert recovered[1] == requests[0][-1]["content"][1]
+    for block in (recovered[0], recovered[2]):
+        assert block["is_error"] is True and "size limit" in block["content"]
+    assert "iVBORw0KGgo" not in str(requests[1])
+    assert messages == requests[1]
+    assert result.text == "Resize the window."
+    assert [e.model_dump()["type"] for e in events] == ["llm.model_selected", "llm.token", "llm.usage"]
+
+
+@pytest.mark.parametrize("status,has_images,calls", [(413, False, 1), (400, True, 1), (413, True, 2)])
+# 功能：不会重试无图片、非体积限制错误，也不会重复提交已移除截图的请求。
+# 设计：两次请求都被拒绝时，断言实际调用次数及最后上报的 HTTP 状态。
+async def test_unrecoverable_payload_errors_propagate(status: int, has_images: bool, calls: int) -> None:
+    messages = _image_batch() if has_images else [{"role": "user", "content": "hello"}]
+    provider, client = _make_provider()
+    client.messages.stream.side_effect = _status_error(status)
+    with pytest.raises(anthropic.APIStatusError) as exc:
+        await _chat(provider, messages)
+    assert exc.value.status_code == status
+    assert client.messages.stream.call_count == calls
+
+
+# 功能：截图被拒且重连时，终端仍能收到恢复后回答的全部文字。
+# 设计：在首个 token 前依次模拟 413 和断连，对照流式事件与最终回答。
+async def test_image_fallback_streams_after_connection_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, client = _make_provider()
+    monkeypatch.setattr("mini_claude.core.llm.provider.asyncio.sleep", AsyncMock())
+    client.messages.stream.side_effect = [
+        _status_error(413), httpx.ReadError("disconnected"), FakeStream(["Try again."], _make_final()),
+    ]
+    result, events = await _chat(provider, _image_batch())
+    tokens = [event.token for event in events if isinstance(event, LlmTokenEvent)]
+    assert "".join(tokens) == result.text == "Try again."

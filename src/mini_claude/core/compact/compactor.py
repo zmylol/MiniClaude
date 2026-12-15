@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from mini_claude.core.bus.events import ContextCompactedEvent
 from mini_claude.core.events.bus import EventBus
+from mini_claude.core.llm.messages import without_tool_images
 
 if TYPE_CHECKING:
     from mini_claude.core.context import ExecutionContext
@@ -84,6 +85,7 @@ class Compactor:
             {"role": "user", "content": result.summary_text},
             {"role": "assistant", "content": "Understood, I'll continue from this summary."},
         ]
+        context.history_compacted = True
         self._write_summary(result.summary_text)
         await self._bus.publish(
             ContextCompactedEvent(
@@ -108,8 +110,7 @@ class Compactor:
         provider: LLMProvider,
         focus: str = "",
     ) -> CompactionResult | None:
-        from mini_claude.core.events.bus import EventBus as _Bus
-
+        messages = [without_tool_images(msg) for msg in messages]
         original_estimate = sum(
             len(str(m.get("content", ""))) for m in messages
         ) // 4  # 粗略 token 估算（字符数 / 4）
@@ -124,11 +125,10 @@ class Compactor:
         ]
 
         try:
-            silent_bus = _Bus()
             response = await provider.chat(
                 messages=compress_request,
                 tool_schemas=[],
-                bus=silent_bus,
+                bus=EventBus(),
                 run_id="compact",
                 step=0,
                 system="You are a helpful assistant that summarizes conversations.",

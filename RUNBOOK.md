@@ -10,6 +10,25 @@ uv run mini-core
 
 默认监听 `127.0.0.1:7437`，按 `Ctrl+C` 优雅退出。
 
+### 读取指定的 macOS 窗口
+
+安装 Peekaboo CLI，使启动 `mini-core` 的终端可以找到 `peekaboo`。使用 Homebrew 时运行
+`brew install openclaw/tap/peekaboo`。用 `peekaboo permissions status` 检查截图进程的
+屏幕录制和辅助功能权限。安装方法和系统设置见 [Peekaboo 快速开始](https://github.com/openclaw/Peekaboo/blob/main/docs/quickstart.md)。
+
+在项目的 `.env` 中选择支持图片的模型。启动 `mini-core` 和 `mini-tui` 后，
+可以试试“用 read_window 读取 TextEdit 中标题为 MiniClaude Readback 的窗口，告诉我里面的数字”。
+用 `peekaboo window list --app TextEdit` 可核对完整标题。截图面向当前配置的模型，
+工具默认请求授权。“Allow once”仅授权当前调用；“Always allow”会记住整个
+`read_window` 工具的权限，后续也适用于其他窗口。每次调用都会重新截图。
+MiniClaude 会把截图发给模型，会话和日志只保存截图摘要、窗口标题及模型的文字回答。
+
+运行 `uv run pytest tests/integration/test_window_read_flow.py` 可离线验证同一会话中的允许、
+拒绝和刷新。要运行 DeepSeek 实机测试，在 `.env` 中设置 `ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic`、
+`MINI_LLM_DEFAULT_MODEL=deepseek-flash` 和对应的 `ANTHROPIC_API_KEY`，然后运行
+`MINI_TEST_LIVE_WINDOW=1 uv run pytest tests/integration/test_window_read_live.py`。
+该测试会打开一个只显示随机四位数的临时窗口，由模型请求读取并核对答案。截图期间需要保持 Mac 已解锁。
+
 ### 验证连通
 
 ```bash

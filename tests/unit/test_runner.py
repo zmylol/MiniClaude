@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
 
+import pytest
 from pydantic import BaseModel
 
 from mini_claude.core.config import MiniConfig
 from mini_claude.core.events.bus import EventBus
-from mini_claude.core.llm.types import LlmResponse, ToolCallBlock
+from mini_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 from mini_claude.core.runner import AgentRunner
+from mini_claude.core.session.model import Session
+from mini_claude.core.session.store import SessionStore
+from mini_claude.core.tools.base import ToolResult
 
 # --- mock provider -----------------------------------------------------------
 
@@ -309,3 +315,60 @@ async def test_session_registers_note_save_tool(tmp_path: Path) -> None:
     await runner.run_and_capture("remember", run_id="run-1", session=session, store=store)
 
     assert "Use Python 3.12" in store.read_notes("sess-1")
+
+
+# 功能：读屏后自动压缩长会话，再次打开时仍能读到摘要和最终回答。
+# 设计：用已落盘的三条旧消息触发旧下标错误，再通过新的存储实例验证恢复内容和截图脱敏。
+async def test_resume_after_screenshot_and_auto_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SessionStore(tmp_path)
+    session = Session(id="chat", mode="chat", status="active", title="", created_at="t", updated_at="t")
+    for role, text in (("user", "hello"), ("assistant", "ready"), ("user", "read the new number")):
+        store.append_message(session.id, role, text)
+
+    pixels = "dGVzdC1zY3JlZW5zaG90"
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": pixels}}
+    tools = AsyncMock(side_effect=[
+        ToolResult("Captured window", content_blocks=[image]), ToolResult("ok"),
+    ])
+    monkeypatch.setattr("mini_claude.core.loop.invoke_tool", tools)
+    high_usage = UsageStats(input_tokens=900, output_tokens=20, context_pct=0.9)
+
+    # 两次工具调用均达到压缩阈值，模型必须先拿到截图才能报告读到的数字。
+    def reply(*, messages: list[dict[str, Any]], step: int, run_id: str, **_: object) -> LlmResponse:
+        if run_id == "compact":
+            return LlmResponse(stop_reason="end_turn", text="The window showed 3842.")
+        if step == 1:
+            return LlmResponse(
+                stop_reason="tool_use", tool_calls=[ToolCallBlock("read", "read_window", {})],
+                usage=high_usage,
+            )
+        if step == 2:
+            assert messages[-1]["content"][0]["content"] == [image]
+            return LlmResponse(
+                stop_reason="tool_use", text="The screenshot says 3842.",
+                tool_calls=[ToolCallBlock("list", "task_list", {})], usage=high_usage,
+            )
+        return LlmResponse(stop_reason="end_turn", text="3842")
+
+    provider = AsyncMock()
+    provider.chat.side_effect = reply
+    config = _config()
+    config.compaction.auto_threshold = 0.8
+    outcome = await AgentRunner(config, provider=provider).run_and_capture(
+        "read the new number", run_id="readback", session=session, store=store,
+    )
+    assert outcome.result == "3842"
+    reopened = SessionStore(tmp_path)
+    reopened.append_message(session.id, "user", "repeat the last answer")
+    next_provider = _CapturingProvider(LlmResponse(stop_reason="end_turn", text="3842 again"))
+    await AgentRunner(config, provider=next_provider).run_and_capture(
+        "repeat the last answer", session=session, store=reopened,
+    )
+    assert next_provider.messages[0] == {"role": "user", "content": "The window showed 3842."}
+    assert next_provider.messages[-2:] == [
+        {"role": "assistant", "content": [{"type": "text", "text": "3842"}]},
+        {"role": "user", "content": "repeat the last answer"},
+    ]
+    assert all(pixels not in file.read_text() for file in tmp_path.rglob("*") if file.is_file())

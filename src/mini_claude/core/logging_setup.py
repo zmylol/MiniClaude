@@ -20,6 +20,8 @@ def setup_logging(config: MiniConfig) -> None:
     root = logging.getLogger()
     root.setLevel(level)
     root.handlers.clear()
+    # SDK 的 DEBUG 请求日志会展开完整请求体，包括截图的 Base64 数据。
+    logging.getLogger("anthropic._base_client").setLevel(max(level, logging.INFO))
 
     stderr_handler = logging.StreamHandler(sys.stderr)
     stderr_handler.setFormatter(formatter)

@@ -61,6 +61,11 @@ _PREVIEW_MAX = 60
 
 # 为权限审批事件生成人类可读的参数摘要
 def param_preview(tool_name: str, params: dict[str, Any]) -> str:
+    if tool_name == "read_window":
+        return (
+            "Send a screenshot to the configured model. "
+            f"App {params.get('app')!r}, window {params.get('window_title')!r}"
+        )
     key = _PREVIEW_KEY.get(tool_name)
     if key and key in params:
         val = str(params[key])

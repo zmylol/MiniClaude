@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any
+
+from mini_claude.core.tools.base import ToolContent
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +34,7 @@ class McpClient:
         self._id = 0
         self._proc: asyncio.subprocess.Process | None = None
         self._reader: asyncio.StreamReader | None = None
+        self._discarding_line = False
         self._writer: asyncio.StreamWriter | None = None
         self._transport = ""
         self._lock = asyncio.Lock()
@@ -71,6 +75,7 @@ class McpClient:
 
     # 发送 initialize 请求完成 MCP 握手
     async def _initialize(self) -> None:
+        self._discarding_line = False
         await self._call("initialize", {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
@@ -90,14 +95,38 @@ class McpClient:
             ))
         return tools
 
-    # 调用 MCP server 上的工具，返回所有 text 内容拼接；连接异常抛 McpServerUnavailableError，工具错误抛 McpToolError
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+    # 纯文本结果沿用字符串；含图结果按原顺序转成 Messages API 内容块。
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> ToolContent:
         response = await self._call("tools/call", {"name": name, "arguments": arguments})
-        parts: list[str] = []
-        for item in response.get("content", []):
+        items = response.get("content", [])
+        if not any(item.get("type") == "image" for item in items):
+            text = "\n".join(str(item["text"]) for item in items if item.get("type") == "text")
+            if response.get("isError"):
+                raise McpToolError(text or "tool execution failed")
+            return text
+        if response.get("isError"):
+            raise McpToolError("tool execution failed with image content")
+
+        parts: list[dict[str, Any]] = []
+        for item in items:
             if item.get("type") == "text":
-                parts.append(str(item["text"]))
-        return "\n".join(parts)
+                parts.append({"type": "text", "text": str(item["text"])})
+            elif item.get("type") == "image":
+                media_type = item.get("mimeType")
+                data = item.get("data")
+                if media_type not in ("image/png", "image/jpeg", "image/gif", "image/webp"):
+                    raise McpToolError("unsupported image MIME type")
+                if not isinstance(data, str) or not data:
+                    raise McpToolError("missing base64 image data")
+                try:
+                    base64.b64decode(data, validate=True)
+                except ValueError as exc:
+                    raise McpToolError("invalid base64 image data") from exc
+                parts.append({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": media_type, "data": data},
+                })
+        return parts
 
     # 后台任务：持续读取 stderr 并记录日志，防止管道缓冲区满
     async def _drain_stderr(self) -> None:
@@ -157,7 +186,7 @@ class McpClient:
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
-                    log.debug("mcp: ignoring non-JSON line: %r", line[:200])
+                    log.debug("mcp: ignoring non-JSON line")
                     continue
                 msg_id = msg.get("id")
                 if msg_id is None:
@@ -194,21 +223,31 @@ class McpClient:
             w.write(data)
             await w.drain()
 
-    # 从 MCP server 读取一行 JSON；跳过空行，仅 EOF（b""）才视为连接断开
+    # 读取一条消息；超长行只报错一次，后续读取会丢弃该行直到换行符。
     async def _read_line(self) -> str:
-        if self._reader is None:
+        reader = self._reader
+        if reader is None:
             raise McpServerUnavailableError("reader unavailable")
-        while True:
-            try:
-                data = await asyncio.wait_for(self._reader.readline(), timeout=30.0)
-            except TimeoutError:
-                raise McpServerUnavailableError("MCP server read timeout")
-            except asyncio.LimitOverrunError as exc:
-                raise McpServerUnavailableError(
-                    f"MCP response too large (>{self._STREAM_LIMIT // 1024 // 1024}MB): {exc}"
-                ) from exc
-            if data == b"":
-                raise McpServerUnavailableError("MCP server closed connection")
-            line = data.decode(errors="replace").strip()
-            if line:
-                return line
+        try:
+            async with asyncio.timeout(30):
+                while True:
+                    try:
+                        data = await reader.readuntil(b"\n")
+                    except asyncio.LimitOverrunError as exc:
+                        await reader.readexactly(exc.consumed)
+                        if not self._discarding_line:
+                            self._discarding_line = True
+                            raise McpToolError("MCP response too large for the transport") from exc
+                        continue
+                    except asyncio.IncompleteReadError as exc:
+                        data = exc.partial
+                    if not data:
+                        raise McpServerUnavailableError("MCP server closed connection")
+                    if self._discarding_line:
+                        self._discarding_line = False
+                        continue
+                    line = data.decode(errors="replace").strip()
+                    if line:
+                        return line
+        except TimeoutError as exc:
+            raise McpServerUnavailableError("MCP server read timeout") from exc

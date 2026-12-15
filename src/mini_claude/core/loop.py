@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -8,9 +9,9 @@ from mini_claude.core.bus.events import StepFinishedEvent, StepStartedEvent
 from mini_claude.core.context import ExecutionContext
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.base import LLMProvider
+from mini_claude.core.llm.messages import without_tool_images
 from mini_claude.core.tools.invocation import invoke_tool
 from mini_claude.core.tools.registry import ToolRegistry
-import logging
 
 if TYPE_CHECKING:
     from mini_claude.core.compact.compactor import Compactor
@@ -77,6 +78,9 @@ class AgentLoop:
                 context.mark_failed("llm_error")
                 break
 
+            # 模型已读取上一轮的工具结果，后续请求只需保留这批截图的摘要。
+            context.messages[-1] = without_tool_images(context.messages[-1])
+
             # [observe] append assistant content blocks to context
             # thinking blocks must come first and be preserved verbatim for extended thinking mode
             blocks: list[dict[str, object]] = list(response.thinking_blocks)
@@ -89,6 +93,7 @@ class AgentLoop:
             context.add_assistant_message(blocks)
 
             # [act] execute each requested tool; errors become tool results so loop continues
+            received_images = False
             if response.stop_reason == "tool_use":
                 for tc in response.tool_calls:
                     result = await invoke_tool(
@@ -96,7 +101,11 @@ class AgentLoop:
                         permission_manager=self._permission_manager,
                         session_id=self._session_id,
                     )
-                    context.add_tool_result(tc.id, result.content, is_error=result.is_error)
+                    if result.content_blocks:
+                        received_images = True
+                    context.add_tool_result(
+                        tc.id, result.content_blocks or result.content, is_error=result.is_error
+                    )
             elif response.stop_reason == "max_tokens" and response.tool_calls:
                 # Output token limit hit mid-tool-call; input is incomplete.
                 # Add synthetic error results so the conversation stays balanced.
@@ -120,6 +129,7 @@ class AgentLoop:
             if (
                 not context.is_done()
                 and response.stop_reason == "tool_use"
+                and not received_images
                 and self._compactor is not None
                 and self._compact_threshold > 0
                 and response.usage is not None

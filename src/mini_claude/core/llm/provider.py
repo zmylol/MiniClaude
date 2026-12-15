@@ -11,6 +11,7 @@ import httpx
 
 from mini_claude.core.bus.events import LlmModelSelectedEvent, LlmTokenEvent, LlmUsageEvent
 from mini_claude.core.events.bus import EventBus
+from mini_claude.core.llm.messages import without_tool_images
 from mini_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 
 _MODEL_CONTEXT_WINDOWS: dict[str, int] = {
@@ -19,8 +20,7 @@ _MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     "claude-opus-4-7": 200_000,
 }
 
-_MAX_STREAM_RETRIES = 3
-_RETRY_BACKOFF_S = (1.0, 2.0, 4.0)
+_STREAM_RETRY_DELAYS = (1.0, 2.0)
 
 log = logging.getLogger(__name__)
 
@@ -92,35 +92,42 @@ class AnthropicProvider:
         if tools:
             kwargs["tools"] = tools
 
-        text_parts: list[str] = []
-        final_message: Any = None
-
-        for attempt in range(1, _MAX_STREAM_RETRIES + 1):
-            text_parts = []
+        retry_delays = iter(_STREAM_RETRY_DELAYS)
+        publish_tokens = True
+        while True:
+            text_parts: list[str] = []
             try:
                 async with self._client.messages.stream(**kwargs) as stream:
                     async for text in stream.text_stream:
-                        # Only publish token events on the first attempt to avoid TUI duplicates
-                        if attempt == 1:
+                        if publish_tokens:
                             await bus.publish(LlmTokenEvent(run_id=run_id, token=text, ts=_now()))
                         text_parts.append(text)
                     final_message = await stream.get_final_message()
-                break  # success
-            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError) as exc:
-                if attempt == _MAX_STREAM_RETRIES:
-                    log.error(
-                        "stream failed after %d attempts run_id=%s step=%d: %s",
-                        _MAX_STREAM_RETRIES, run_id, step, exc,
-                    )
+                break
+            except anthropic.APIStatusError as exc:
+                if exc.status_code != 413 or not messages:
                     raise
-                delay = _RETRY_BACKOFF_S[attempt - 1]
-                log.warning(
-                    "stream dropped (attempt %d/%d) run_id=%s step=%d: %s — retrying in %.0fs",
-                    attempt, _MAX_STREAM_RETRIES, run_id, step, exc, delay,
+                last = without_tool_images(
+                    messages[-1],
+                    error="Images could not be delivered: the request exceeded the size limit. "
+                    "Ask the user to reduce the window size or request one image at a time.",
                 )
+                if last == messages[-1]:
+                    raise
+                # 将失败状态保留在会话中；去图后再次收到 413 会直接抛出。
+                messages[-1] = last
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError) as exc:
+                delay = next(retry_delays, None)
+                if delay is None:
+                    raise
+                log.warning(
+                    "stream dropped run_id=%s step=%d: %s — retrying in %.0fs",
+                    run_id, step, exc, delay,
+                )
+                # 首个 token 之前断连时，重连后的回答仍需流式显示。
+                if text_parts:
+                    publish_tokens = False
                 await asyncio.sleep(delay)
-
-        assert final_message is not None
 
         usage = final_message.usage
         cache_read: int = getattr(usage, "cache_read_input_tokens", 0) or 0

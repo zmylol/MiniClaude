@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
+from mini_claude.core.llm.messages import without_tool_images
 from mini_claude.core.session.model import Session
 
 logger = logging.getLogger(__name__)
@@ -16,6 +19,15 @@ MessageContent = str | list[dict[str, Any]]
 # 返回当前 UTC 时间的 ISO 8601 字符串
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+# 将一条会话消息编码为 JSONL，图片仅保留文字摘要。
+def _thread_line(role: str, content: MessageContent, run_id: str | None = None) -> str:
+    row = without_tool_images({"role": role, "content": content})
+    row["ts"] = _now()
+    if run_id is not None:
+        row["run_id"] = run_id
+    return json.dumps(row, ensure_ascii=False) + "\n"
 
 
 class SessionStore:
@@ -54,13 +66,10 @@ class SessionStore:
         content: MessageContent,
         run_id: str | None = None,
     ) -> None:
-        row: dict[str, Any] = {"ts": _now(), "role": role, "content": content}
-        if run_id is not None:
-            row["run_id"] = run_id
         path = self.session_dir(sid)
         path.mkdir(parents=True, exist_ok=True)
         with (path / "thread.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            f.write(_thread_line(role, content, run_id))
 
     # 批量追加一次 run 新产生的消息到 thread.jsonl
     def append_messages(
@@ -129,17 +138,27 @@ class SessionStore:
             return messages[:last_balanced]
         return messages
 
-    # 将压缩后的消息对覆盖写入 thread.jsonl，原文件备份为 thread_<ts>.jsonl.bak
+    # 完整写入新会话并备份旧版本，再原子替换 thread.jsonl。
     def write_compacted(self, sid: str, messages: list[dict[str, Any]]) -> None:
         path = self.session_dir(sid) / "thread.jsonl"
-        ts_str = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-        bak = self.session_dir(sid) / f"thread_{ts_str}.jsonl.bak"
-        if path.exists():
-            path.rename(bak)
-        with path.open("w", encoding="utf-8") as f:
-            for msg in messages:
-                row: dict[str, Any] = {"ts": _now(), "role": msg["role"], "content": msg["content"]}
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete_on_close=False) as f:
+            f.writelines(_thread_line(msg["role"], msg["content"]) for msg in messages)
+            f.close()
+            replacement = Path(f.name)
+            if not path.exists():
+                replacement.replace(path)
+                return
+
+            stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+            with NamedTemporaryFile(
+                dir=path.parent, prefix=f"thread_{stamp}_", suffix=".jsonl.bak", delete=False,
+            ) as backup:
+                try:
+                    shutil.copyfile(path, backup.name)
+                    replacement.replace(path)
+                except OSError:
+                    Path(backup.name).unlink()
+                    raise
 
     # 读取 notes.md 全文，文件不存在时返回空字符串
     def read_notes(self, sid: str) -> str:

@@ -1,11 +1,22 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+from copy import deepcopy
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import BaseModel
 
+from mini_claude.core.bus.events import ToolCallFinishedEvent
+from mini_claude.core.context import ExecutionContext
+from mini_claude.core.events.bus import EventBus
+from mini_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
+from mini_claude.core.loop import AgentLoop
 from mini_claude.core.mcp.client import McpClient, McpServerUnavailableError, McpToolDef
 from mini_claude.core.mcp.tool import McpTool
+from mini_claude.core.tools.registry import ToolRegistry
 
 
 def _make_tool(
@@ -71,3 +82,141 @@ def test_input_schema_from_tool_def() -> None:
     tool, _ = _make_tool()
     assert McpTool.params_model is None
     assert "path" in tool.input_schema.get("properties", {})
+
+
+# 功能：纯文字 MCP 结果继续按换行拼接，工具主动报告的错误可返回给模型。
+# 设计：为同一个工具依次注入正常与 isError 响应，对照检查结果和失败信息。
+async def test_text_only_mcp_result_and_reported_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = McpClient()
+    tool = McpTool(client, "test", McpToolDef("read", ""))
+    parts = [{"type": "text", "text": "first"}, {"type": "text", "text": "second"}]
+    monkeypatch.setattr(client, "_call", AsyncMock(side_effect=[
+        {"content": parts},
+        {"content": parts, "isError": True},
+    ]))
+    result = await tool.invoke({})
+    assert result.content == "first\nsecond"
+    assert result.content_blocks is None
+    error = await tool.invoke({})
+    assert error.is_error
+    assert "first\nsecond" in error.content
+
+
+# 功能：工具报告图文错误时，只返回失败说明，不披露截图及附带的文字。
+# 设计：在同一响应中放入可识别的两种私有内容，检查工具错误的可见文本。
+async def test_mcp_error_with_image_hides_its_contents(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = McpClient()
+    parts = [
+        {"type": "text", "text": "private caption"},
+        {"type": "image", "mimeType": "image/png", "data": "cGl4ZWxz"},
+    ]
+    monkeypatch.setattr(client, "_call", AsyncMock(return_value={"isError": True, "content": parts}))
+    result = await McpTool(client, "test", McpToolDef("capture", "")).invoke({})
+    assert result.is_error and result.error_type == "tool_error"
+    assert "failed" in result.content
+    assert "private caption" not in result.content
+    assert "cGl4ZWxz" not in result.content
+
+
+# 功能：超长响应只影响当前调用，下一次调用跳过剩余数据并读到自己的回复。
+# 设计：分批传入超长行、诊断和下一条 JSON，检查工具错误分类、发送次数及日志。
+async def test_oversize_mcp_response_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = McpClient()
+    writes = AsyncMock()
+    monkeypatch.setattr(client, "_write_line", writes)
+    reader = asyncio.StreamReader(limit=100)
+    client._reader = reader
+    tool = McpTool(client, "test", McpToolDef("capture", ""))
+    reader.feed_data(b"x" * 101)
+    result = await tool.invoke({})
+    assert result.is_error and result.error_type == "tool_error"
+    assert "response too large" in result.content
+
+    reader.feed_data(b"private image tail" * 8 + b"\nprivate diagnostic\n")
+    reader.feed_data(b'{"id":2,"result":{"content":[{"type":"text","text":"fresh"}]}}\n')
+    with caplog.at_level(logging.DEBUG, logger="mini_claude.core.mcp.client"):
+        second = await tool.invoke({})
+    assert second.content == "fresh"
+    assert writes.await_count == 2
+    assert "private" not in caplog.text
+
+
+# 功能：拦截接口不接受的图片类型和无效编码，错误说明中不带原始数据。
+# 设计：模拟含不支持的 MIME 或错误 Base64 的 MCP 图片，检查其错误返回。
+@pytest.mark.parametrize("mime,data", [("image/svg+xml", "AAAA"), ("image/png", "@@@")])
+async def test_invalid_mcp_image_is_a_tool_error(
+    monkeypatch: pytest.MonkeyPatch, mime: str, data: str
+) -> None:
+    client = McpClient()
+    monkeypatch.setattr(client, "_call", AsyncMock(return_value={
+        "content": [{"type": "image", "mimeType": mime, "data": data}],
+    }))
+    result = await McpTool(client, "test", McpToolDef("capture", "")).invoke({})
+    assert result.is_error and result.error_type == "tool_error"
+    assert data not in result.content
+
+
+@pytest.mark.parametrize("refresh_failed", [False, True])
+# 功能：模型只收到新截图；刷新失败时，上一帧也不会随错误消息再次发送。
+# 设计：记录两次成功或先成功后失败的完整模型请求，同时检查终端摘要。
+async def test_image_reaches_next_model_step_and_events_only_show_summary(
+    monkeypatch: pytest.MonkeyPatch, refresh_failed: bool,
+) -> None:
+    client = McpClient()
+    tool = McpTool(client, "test", McpToolDef("capture", "Read a window"))
+    registry = ToolRegistry()
+    registry.register(tool)
+    # Both observations contain a PNG plus companion text in wire order.
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF1sAAAAASUVORK5CYII="
+    parts = [
+        {"type": "text", "text": "window title"},
+        {"type": "image", "mimeType": "image/png", "data": png},
+        {"type": "text", "text": "window content"},
+    ]
+    success = {"content": parts}
+    failure = {"isError": True, "content": [{"type": "text", "text": "Window closed."}]}
+    monkeypatch.setattr(client, "_call", AsyncMock(side_effect=[
+        success, failure if refresh_failed else success,
+    ]))
+    usage = UsageStats(input_tokens=50, output_tokens=3, context_pct=0.9)
+    responses = iter([
+        LlmResponse(stop_reason="tool_use", tool_calls=[ToolCallBlock(uid, tool.name, {})], usage=usage)
+        for uid in ("first", "second")
+    ] + [LlmResponse(stop_reason="end_turn", text="done")])
+    requests: list[list[dict[str, Any]]] = []
+
+    # 留下本轮快照，避免后续上下文更新影响断言。
+    async def chat(*, messages: list[dict[str, Any]], **kwargs: object) -> LlmResponse:
+        requests.append(deepcopy(messages))
+        return next(responses)
+
+    provider, compactor = AsyncMock(), AsyncMock()
+    provider.chat.side_effect = chat
+    outputs: list[str] = []
+
+    # 收集终端实际收到的工具完成事件内容。
+    async def observe(event: BaseModel) -> None:
+        if isinstance(event, ToolCallFinishedEvent):
+            outputs.append(event.output)
+
+    bus = EventBus()
+    bus.subscribe(observe)
+    context = ExecutionContext(run_id="r1", goal="read window", max_steps=3)
+    await AgentLoop(provider, registry, bus, compactor=compactor).run(context)
+
+    expected = [parts[0], {
+        "type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png},
+    }, parts[2]]
+    assert requests[1][-1]["content"][0]["content"] == expected
+    assert png not in str(requests[2][:-1])
+    latest = requests[2][-1]["content"][0]
+    if refresh_failed:
+        assert latest["is_error"] and "Window closed" in latest["content"]
+        assert outputs == ["[image: image/png]"]
+    else:
+        assert latest["content"] == expected
+        assert outputs == ["[image: image/png]"] * 2
+        compactor.compact.assert_not_awaited()
+    assert context.status == "success"

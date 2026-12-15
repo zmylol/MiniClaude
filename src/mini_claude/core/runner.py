@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +31,7 @@ from mini_claude.core.tools.builtin import (
     ListDirTool,
     NoteSaveTool,
     ReadFileTool,
+    ReadWindowTool,
     TaskCreateTool,
     TaskGetTool,
     TaskListTool,
@@ -99,6 +102,8 @@ class AgentRunner:
         for t in [ReadFileTool(), BashTool(), WriteFileTool(), ListDirTool()]:
             if _ok(t.name):
                 registry.register(t)
+        if sys.platform == "darwin" and _ok(ReadWindowTool.name) and shutil.which("peekaboo"):
+            registry.register(ReadWindowTool())
         for t in [
             TaskCreateTool(task_manager),
             TaskUpdateTool(task_manager),
@@ -180,8 +185,6 @@ class AgentRunner:
             project_context=project_ctx,
             system_prompt_override=system_prompt_override,
         )
-        prefill_len = len(history)
-
         async with EventWriter(run_path / "events.jsonl") as writer:
             writer.subscribe(bus)
             await bus.publish(RunStartedEvent(run_id=run_id, goal=goal, ts=_now()))
@@ -250,7 +253,10 @@ class AgentRunner:
             )
 
         if session is not None and store is not None:
-            store.append_messages(session.id, context.messages[prefill_len:], run_id=run_id)
+            if context.history_compacted:
+                store.write_compacted(session.id, context.messages)
+            else:
+                store.append_messages(session.id, context.messages[len(history):], run_id=run_id)
 
         if cancelled:
             raise asyncio.CancelledError()

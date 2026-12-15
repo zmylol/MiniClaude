@@ -191,7 +191,7 @@ async def test_input_submit_appends_user_turn_and_disables_prompt() -> None:
     assert area.disabled
     assert area.text == ""
     assert "agent is working" in area.border_title.lower()
-    assert appended[0].content == "[bold]>[/bold] hello"
+    assert str(appended[0].content) == "> hello"
 
 
 # 功能：验证未知事件类型不抛异常也不追加任何 widget
