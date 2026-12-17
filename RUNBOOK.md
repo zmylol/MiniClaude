@@ -10,6 +10,37 @@ uv run mini-core
 
 默认监听 `127.0.0.1:7437`，按 `Ctrl+C` 优雅退出。
 
+### 控制任务步数
+
+每轮模型决策计一步。同一轮请求多个工具仍计一步，审批不额外计步。
+默认上限为 20 步。模型每轮收到剩余步数，剩 5 步时开始聚焦核心目标，
+倒数第二步是最后一次工具调用机会，最后一步只回答。因此只读一次窗口再回答至少需要 2 步。
+最后一轮若模型用 `[未完成]` 开头说明剩余工作，系统保留这段文字并报告 `exceeded_max_steps`。
+
+### 使用 Playwright 操作网页
+
+1. 在 Chrome 默认个人资料里安装微软的 [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)（后台模式需要 0.5.0 或更高版本）。
+2. 在项目根目录启动 `mini-core`。`.mini/config.toml` 通过 `npx` 启动固定版本的
+   [Playwright MCP](https://github.com/microsoft/playwright-mcp)。首次启动可能需要联网下载依赖。
+   日志中出现 `server 'playwright' connected` 表示已发现工具。第一次使用工具时才会连接 Chrome。
+3. 首次在 TUI 输入“用 `playwright__browser_tabs` 的 `list` 操作列出 MiniClaude 标签页”。批准工具调用后，Chrome 会显示连接页。
+   在 90 秒内滑到连接页底部，保持已有标签页未选中，点击 `Allow`。扩展会为橙色的 `MiniClaude` 标签页组新建空白页。
+   如果要操作现有页面，只选择愿意交给它的标签页。首次连接超时可再次列出标签页。
+4. 连接后试试“打开 https://example.com 并告诉我页面主标题”。如果导航、点击或输入超时，先检查页面是否已变化，避免重复操作。
+
+连接页可能切到前台。连接后 `--background` 让浏览器在后台操作，标签页仍然可见。
+可以把标签页拖入或移出组，点击扩展图标管理或断开连接，详见[扩展说明](https://github.com/microsoft/playwright/tree/main/packages/extension#readme)。
+断开后标签页保留。浏览器复用当前个人资料的登录状态，同一守护进程的会话共享这组标签页。
+浏览器工具默认申请授权，页面文字和输入参数会进入会话历史与事件日志，避免输入密码或验证码。
+`allowed_tools` 列出启用的工具原名，未配置时注册全部，空列表禁用全部。
+
+当前固定版本通过内部选项 `--snapshot-mode explicit` 在操作结果里直接返回页面快照。
+升级时运行以下测试。它检查标签页组配置，用独立无头浏览器验证本机测试页面的导航和点击，避免影响个人标签页。
+
+```bash
+MINI_TEST_PLAYWRIGHT=1 uv run pytest tests/integration/test_playwright_mcp.py
+```
+
 ### 读取指定的 macOS 窗口
 
 安装 Peekaboo CLI，使启动 `mini-core` 的终端可以找到 `peekaboo`。使用 Homebrew 时运行
@@ -46,7 +77,8 @@ kill $(pgrep -f mini-core)
 
 ## 配置
 
-优先级（低 → 高）：**内建默认值 → `~/.mini/config.toml` → `.env` → 系统环境变量**。
+配置按 **内建默认值 → `~/.mini/config.toml` → `.mini/config.toml` → `.env` → 系统环境变量** 的顺序覆盖。
+同名 MCP 服务使用最后一份配置。设置 `MINI_CONFIG` 后只加载该路径的 TOML。
 
 ### `~/.mini/config.toml`
 
@@ -74,6 +106,7 @@ cp .env.example .env
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `MINI_CONFIG` | `~/.mini/config.toml` | 覆盖配置文件路径 |
+| `MINI_MAX_STEPS` | `20` | 每次任务的模型决策轮数上限，含最终回答 |
 | `MINI_HOST` | `127.0.0.1` | TCP 监听地址 |
 | `MINI_PORT` | `7437` | TCP 监听端口 |
 | `MINI_LOG_LEVEL` | `INFO` | 日志级别（DEBUG / INFO / WARNING / ERROR） |
