@@ -49,7 +49,7 @@ All commands are sent as JSON-RPC 2.0 requests. The `type` field inside `params`
   "id": "u-1",
   "method": "core.ping",
   "params": {
-    "client": "cli/1.1.0"
+    "client": "cli/1.2.0"
   }
 }
 ```
@@ -95,7 +95,7 @@ All commands are sent as JSON-RPC 2.0 requests. The `type` field inside `params`
   "jsonrpc": "2.0",
   "id": "u-1",
   "result": {
-    "server_version": "1.1.0",
+    "server_version": "1.2.0",
     "uptime_ms": 12,
     "received_at": "2026-05-16T10:00:00.001Z"
   }
