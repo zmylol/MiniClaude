@@ -9,7 +9,7 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-from mini_claude.core.bus.events import LlmTokenEvent
+from mini_claude.core.bus.events import LlmTokenEvent, LlmUsageEvent
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.base import STEP_BUDGET_HEADER
 from mini_claude.core.llm.provider import AnthropicProvider
@@ -38,11 +38,12 @@ def _make_final(
     input_tokens: int = 100,
     output_tokens: int = 50,
     cache_read: int = 0,
+    cache_create: int = 0,
 ) -> MagicMock:
     msg = MagicMock()
     msg.stop_reason = stop_reason
     msg.content = content or []
-    msg.usage = _make_usage(input_tokens, output_tokens, cache_read)
+    msg.usage = _make_usage(input_tokens, output_tokens, cache_read, cache_create)
     return msg
 
 
@@ -78,11 +79,13 @@ def _make_provider(
     input_tokens: int = 100,
     output_tokens: int = 50,
     cache_read: int = 0,
+    cache_create: int = 0,
+    model: str = "test-model",
 ) -> tuple[AnthropicProvider, MagicMock]:
-    final = _make_final(stop_reason, content, input_tokens, output_tokens, cache_read)
+    final = _make_final(stop_reason, content, input_tokens, output_tokens, cache_read, cache_create)
     client = MagicMock()
     client.messages.stream.return_value = FakeStream(texts or [], final)
-    return AnthropicProvider(model="test-model", client=client), client
+    return AnthropicProvider(model=model, client=client), client
 
 
 async def _chat(
@@ -150,17 +153,25 @@ async def test_token_events_published_per_chunk() -> None:
     assert tokens[1].token == " world"  # type: ignore[attr-defined]
 
 
-# 功能：验证 llm.usage 事件中的 token 统计字段（input、output、cache_read）正确
-# 设计：向 FakeStream 注入固定 usage 值，断言三个字段精确匹配，因为这些字段是 S6 成本计算的数据源
-async def test_usage_event_published_after_stream() -> None:
-    provider, _ = _make_provider(input_tokens=200, output_tokens=75, cache_read=150)
-    _, events = await _chat(provider)
-    usage_events = [e for e in events if e.type == "llm.usage"]  # type: ignore[attr-defined]
-    assert len(usage_events) == 1
-    ue = usage_events[0]
-    assert ue.input_tokens == 200  # type: ignore[attr-defined]
-    assert ue.output_tokens == 75  # type: ignore[attr-defined]
-    assert ue.cache_read_input_tokens == 150  # type: ignore[attr-defined]
+@pytest.mark.parametrize(("model", "expected"), [
+    ("deepseek-flash", 160_000 / 1_048_576),
+    ("test-model", 0.8),
+])
+# 功能：按模型窗口计算含缓存的输入占用率，同时保留各项原始用量。
+# 设计：用相同输入对照 DeepSeek 和未知模型，核对 TUI 事件和自动压缩使用的返回值。
+async def test_usage_event_published_after_stream(model: str, expected: float) -> None:
+    provider, _ = _make_provider(
+        model=model, input_tokens=200, output_tokens=75, cache_read=150_000, cache_create=9_800,
+    )
+    result, events = await _chat(provider)
+    event, = [e for e in events if isinstance(e, LlmUsageEvent)]
+    assert result.usage is not None
+    for usage in (event, result.usage):
+        assert usage.input_tokens == 200
+        assert usage.output_tokens == 75
+        assert usage.cache_read_input_tokens == 150_000
+        assert usage.cache_creation_input_tokens == 9_800
+        assert usage.context_pct == expected
 
 
 # 功能：验证事件发布顺序为 model_selected → token（×N） → usage

@@ -16,6 +16,7 @@ from mini_claude.core.llm.messages import without_tool_images
 from mini_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 
 _MODEL_CONTEXT_WINDOWS: dict[str, int] = {
+    "deepseek-flash": 1_048_576,
     "claude-sonnet-4-6": 200_000,
     "claude-haiku-4-5-20251001": 200_000,
     "claude-opus-4-7": 200_000,
@@ -145,7 +146,8 @@ class AnthropicProvider:
         usage = final_message.usage
         cache_read: int = getattr(usage, "cache_read_input_tokens", 0) or 0
         cache_create: int = getattr(usage, "cache_creation_input_tokens", 0) or 0
-        context_pct = usage.input_tokens / _context_window(self._model)
+        total_input = usage.input_tokens + cache_read + cache_create
+        context_pct = total_input / _context_window(self._model)
 
         await bus.publish(
             LlmUsageEvent(
