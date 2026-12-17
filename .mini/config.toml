@@ -1,0 +1,19 @@
+[[mcp.servers]]
+name = "playwright"
+command = "npx"
+args = [
+    "--yes", "--prefer-offline", "--ignore-scripts", "@playwright/mcp@0.0.87",
+    "--browser", "chrome", "--extension", "--background", "--no-webmcp",
+    "--session-name", "MiniClaude", "--session-color", "orange",
+    # 此固定版本的 explicit 会随操作直接返回快照。升级时重跑浏览器集成测试。
+    "--snapshot-mode", "explicit",
+    "--codegen", "none", "--timeout-navigation", "20000",
+    "--output-dir", "workspace/playwright",
+]
+env = { ANTHROPIC_API_KEY = "", PLAYWRIGHT_MCP_EXTENSION_TOKEN = "" }
+allowed_tools = [
+    "browser_navigate", "browser_navigate_back", "browser_tabs", "browser_close",
+    "browser_snapshot", "browser_find", "browser_take_screenshot",
+    "browser_click", "browser_hover", "browser_type", "browser_fill_form",
+    "browser_select_option", "browser_press_key", "browser_handle_dialog", "browser_wait_for",
+]

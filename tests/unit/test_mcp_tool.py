@@ -5,6 +5,7 @@ import base64
 import logging
 from copy import deepcopy
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -13,13 +14,41 @@ from PIL import Image
 from pydantic import BaseModel
 
 from mini_claude.core.bus.events import ToolCallFinishedEvent
+from mini_claude.core.config import get_config
 from mini_claude.core.context import ExecutionContext
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 from mini_claude.core.loop import AgentLoop
 from mini_claude.core.mcp.client import McpClient, McpServerUnavailableError, McpToolDef
+from mini_claude.core.mcp.server import McpServerManager
 from mini_claude.core.mcp.tool import McpTool
 from mini_claude.core.tools.registry import ToolRegistry
+
+
+@pytest.mark.parametrize(("setting", "expected"), [
+    ('allowed_tools = ["browser_click"]', ["browser_click"]),
+    ("allowed_tools = []", []),
+    ("", ["browser_click", "browser_run_code_unsafe"]),
+])
+# 功能：MCP 仅注册配置允许的工具，未配置时保持原有行为
+# 设计：加载同名服务，验证后一份配置整体覆盖前一份，过滤在添加前缀之前执行
+async def test_mcp_allowed_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str, expected: list[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "config.toml"
+    path.write_text(f'[[mcp.servers]]\nname = "web"\n[[mcp.servers]]\nname = "web"\n{setting}\n')
+    monkeypatch.setenv("MINI_CONFIG", str(path))
+    client = AsyncMock(spec=McpClient)
+    client.list_tools.return_value = [
+        McpToolDef("browser_click", ""), McpToolDef("browser_run_code_unsafe", ""),
+    ]
+    manager = McpServerManager()
+    connect = AsyncMock(return_value=client)
+    monkeypatch.setattr(manager, "_connect", connect)
+    await manager.start_all(get_config().mcp.servers)
+    connect.assert_awaited_once()
+    assert [t.name for t in manager.get_tools()] == [f"web__{name}" for name in expected]
 
 
 def _make_tool(

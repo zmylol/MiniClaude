@@ -65,6 +65,7 @@ class McpServerConfig:
     env: dict[str, str] = field(default_factory=dict)
     host: str = "localhost"        # tcp 专用
     port: int = 3000               # tcp 专用
+    allowed_tools: list[str] | None = None
 
 
 @dataclass
@@ -263,6 +264,13 @@ def _apply_toml(config: MiniConfig, data: dict[str, Any]) -> None:
             if transport not in ("stdio", "tcp"):
                 raise SystemExit(f"Config error: mcp.servers[{i}].transport must be 'stdio' or 'tcp'")
             s = McpServerConfig(name=name, transport=transport)
+            if "allowed_tools" in srv:
+                val = srv["allowed_tools"]
+                if not isinstance(val, list) or not all(isinstance(t, str) and t for t in val):
+                    raise SystemExit(
+                        f"Config error: mcp.servers[{i}].allowed_tools must be an array of names"
+                    )
+                s.allowed_tools = val
             if "command" in srv:
                 val = srv["command"]
                 if not isinstance(val, str):

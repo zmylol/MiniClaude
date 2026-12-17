@@ -22,6 +22,8 @@ def free_port() -> int:
 @pytest.fixture
 async def running_daemon(free_port: int) -> AsyncGenerator[subprocess.Popen[bytes], None]:
     env = os.environ.copy()
+    # IPC 测试不启动项目或用户配置的外部 MCP 服务。
+    env["MINI_CONFIG"] = os.devnull
     env["MINI_PORT"] = str(free_port)
     env["MINI_LOG_FILE"] = ""
     env["MINI_LOG_LEVEL"] = "WARNING"

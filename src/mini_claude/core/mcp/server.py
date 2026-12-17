@@ -18,10 +18,14 @@ class McpServerManager:
 
     # 依次连接每个 MCP server，发现工具后缓存供后续 registry 使用；失败时记录日志并跳过
     async def start_all(self, servers: list[McpServerConfig]) -> None:
-        for cfg in servers:
+        # 全局和项目配置同名时只连接最后一个，避免混入被覆盖服务的工具。
+        by_name = {cfg.name: cfg for cfg in servers}
+        for cfg in by_name.values():
             try:
                 client = await self._connect(cfg)
                 tool_defs = await client.list_tools()
+                if cfg.allowed_tools is not None:
+                    tool_defs = [t for t in tool_defs if t.name in cfg.allowed_tools]
                 for tool_def in tool_defs:
                     self._tools.append(McpTool(client, cfg.name, tool_def))
                 self._clients[cfg.name] = client
