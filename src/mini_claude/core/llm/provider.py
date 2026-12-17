@@ -3,13 +3,20 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import AsyncIterable, AsyncIterator
 from datetime import UTC, datetime
+from time import monotonic
 from typing import Any
 
 import anthropic
 import httpx
 
-from mini_claude.core.bus.events import LlmModelSelectedEvent, LlmTokenEvent, LlmUsageEvent
+from mini_claude.core.bus.events import (
+    LlmModelSelectedEvent,
+    LlmProgressEvent,
+    LlmTokenEvent,
+    LlmUsageEvent,
+)
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, STEP_BUDGET_HEADER
 from mini_claude.core.llm.messages import without_tool_images
@@ -35,6 +42,47 @@ def _context_window(model: str) -> int:
 # 返回当前 UTC 时间的 ISO 8601 字符串
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+# 每次连接从零估算输出，推理和工具参数仅计入字节数，只有可见文字交给调用者。
+async def _stream_text(
+    stream: AsyncIterable[Any], bus: EventBus, run_id: str, model: str,
+) -> AsyncIterator[str]:
+    output_bytes = 0
+    next_update = 0.0
+    async for event in stream:
+        if event.type == "message_start":
+            usage = event.message.usage
+            start = LlmProgressEvent(
+                run_id=run_id,
+                input_tokens=usage.input_tokens,
+                cache_read_input_tokens=getattr(usage, "cache_read_input_tokens", 0) or 0,
+                cache_creation_input_tokens=getattr(usage, "cache_creation_input_tokens", 0) or 0,
+                context_window=_context_window(model),
+                estimated_output_tokens=0,
+                ts=_now(),
+            )
+            await bus.publish(start)
+        elif event.type == "content_block_delta":
+            delta = event.delta
+            if delta.type == "text_delta":
+                fragment = delta.text
+            elif delta.type == "thinking_delta":
+                fragment = delta.thinking
+            elif delta.type == "input_json_delta":
+                fragment = delta.partial_json
+            else:
+                continue
+            output_bytes += len(fragment.encode("utf-8"))
+            now = monotonic()
+            if fragment and now >= next_update:
+                await bus.publish(start.model_copy(update={
+                    "estimated_output_tokens": (output_bytes + 3) // 4,
+                    "ts": _now(),
+                }))
+                next_update = now + 0.1
+            if delta.type == "text_delta":
+                yield fragment
 
 
 class AnthropicProvider:
@@ -99,7 +147,7 @@ class AnthropicProvider:
             matched = 0
             try:
                 async with self._client.messages.stream(**kwargs) as stream:
-                    async for text in stream.text_stream:
+                    async for text in _stream_text(stream, bus, run_id, self._model):
                         text_parts.append(text)
                         replace = False
                         if displayed:

@@ -1299,6 +1299,87 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 }
 ```
 
+### LlmProgressEvent
+
+| Field | Type | Required |
+|---|---|---|
+| `type` | `string` | no |
+| `run_id` | `string` | yes |
+| `input_tokens` | `integer` | yes |
+| `cache_read_input_tokens` | `integer` | yes |
+| `cache_creation_input_tokens` | `integer` | yes |
+| `context_window` | `integer` | yes |
+| `estimated_output_tokens` | `integer` | yes |
+| `ts` | `string` | yes |
+
+```json
+{
+  "properties": {
+    "type": {
+      "const": "llm.progress",
+      "default": "llm.progress",
+      "title": "Type",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "input_tokens": {
+      "title": "Input Tokens",
+      "type": "integer"
+    },
+    "cache_read_input_tokens": {
+      "title": "Cache Read Input Tokens",
+      "type": "integer"
+    },
+    "cache_creation_input_tokens": {
+      "title": "Cache Creation Input Tokens",
+      "type": "integer"
+    },
+    "context_window": {
+      "title": "Context Window",
+      "type": "integer"
+    },
+    "estimated_output_tokens": {
+      "description": "Cumulative estimate for this stream attempt, superseded by llm.usage",
+      "title": "Estimated Output Tokens",
+      "type": "integer"
+    },
+    "ts": {
+      "title": "Ts",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "context_window",
+    "estimated_output_tokens",
+    "ts"
+  ],
+  "title": "LlmProgressEvent",
+  "type": "object"
+}
+```
+
+**Example:**
+
+```json
+{
+  "type": "llm.progress",
+  "run_id": "20260516-100000-abc123",
+  "input_tokens": 512,
+  "cache_read_input_tokens": 490,
+  "cache_creation_input_tokens": 0,
+  "context_window": 200000,
+  "estimated_output_tokens": 24,
+  "ts": "2026-05-16T10:00:00.001Z"
+}
+```
+
 ### LlmUsageEvent
 
 | Field | Type | Required |

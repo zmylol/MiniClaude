@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from copy import deepcopy
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,7 +11,7 @@ import httpx
 import pytest
 from pydantic import BaseModel
 
-from mini_claude.core.bus.events import LlmTokenEvent, LlmUsageEvent
+from mini_claude.core.bus.events import LlmProgressEvent, LlmTokenEvent, LlmUsageEvent
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.base import STEP_BUDGET_HEADER
 from mini_claude.core.llm.provider import AnthropicProvider
@@ -52,7 +54,7 @@ class FakeStream:
     """Minimal async context manager that fakes the anthropic streaming interface."""
 
     def __init__(self, texts: list[str], final: MagicMock) -> None:
-        self._texts = texts
+        self.deltas = [SimpleNamespace(type="text_delta", text=t) for t in texts]
         self._final = final
 
     async def __aenter__(self) -> FakeStream:
@@ -61,13 +63,11 @@ class FakeStream:
     async def __aexit__(self, *args: object) -> None:
         pass
 
-    @property
-    def text_stream(self):  # type: ignore[return]
-        async def _gen():
-            for t in self._texts:
-                yield t
-
-        return _gen()
+    # 按 SDK 的事件顺序发出输入用量和各类内容增量。
+    async def __aiter__(self) -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(type="message_start", message=self._final)
+        for delta in self.deltas:
+            yield SimpleNamespace(type="content_block_delta", delta=delta)
 
     async def get_final_message(self) -> MagicMock:
         return self._final
@@ -164,6 +164,31 @@ async def test_token_events_published_per_chunk() -> None:
     assert tokens[1].token == " world"  # type: ignore[attr-defined]
 
 
+# 功能：首包即显示输入用量，之后按累计字节节流估算输出，只有可见文本能进入回答。
+# 设计：交错推理、工具参数和文字，固定分片时间并检查事件不含原始推理或参数，最终用量仍取自服务端。
+async def test_stream_progress_counts_hidden_and_visible_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, client = _make_provider(
+        model="deepseek-flash", input_tokens=100, cache_read=42, cache_create=8, output_tokens=17,
+    )
+    client.messages.stream.return_value.deltas = [
+        SimpleNamespace(type="thinking_delta", thinking="秘密"),
+        SimpleNamespace(type="input_json_delta", partial_json="private"),
+        SimpleNamespace(type="text_delta", text="回答"),
+    ]
+    times = iter([0.0, 0.01, 0.2])
+    monkeypatch.setattr("mini_claude.core.llm.provider.monotonic", lambda: next(times))
+    result, events = await _chat(provider)
+    progress = [e for e in events if isinstance(e, LlmProgressEvent)]
+    assert [p.estimated_output_tokens for p in progress] == [0, 2, 5]
+    assert progress[0].input_tokens == 100
+    assert progress[0].cache_read_input_tokens == 42
+    assert progress[0].cache_creation_input_tokens == 8
+    assert progress[0].context_window == 1_048_576
+    assert "秘密" not in str(events) and "private" not in str(events)
+    assert result.text == "回答"
+    assert isinstance(events[-1], LlmUsageEvent) and events[-1].output_tokens == 17
+
+
 @pytest.mark.parametrize(("model", "expected"), [
     ("deepseek-flash", 160_000 / 1_048_576),
     ("test-model", 0.8),
@@ -185,7 +210,7 @@ async def test_usage_event_published_after_stream(model: str, expected: float) -
         assert usage.context_pct == expected
 
 
-# 功能：验证事件发布顺序为 model_selected → token（×N） → usage
+# 功能：验证先发布模型选择事件，再发布进度和文本，最后发布实际用量。
 # 设计：检查类型列表的首尾元素，聚焦 provider 的时序契约，而非中间 token 事件的顺序（那由流本身决定）
 async def test_event_order_model_selected_first_usage_last() -> None:
     provider, _ = _make_provider(texts=["hi"])
@@ -294,7 +319,9 @@ async def test_oversize_image_batch_recovers_with_tool_errors() -> None:
     assert "iVBORw0KGgo" not in str(requests[1])
     assert messages == requests[1]
     assert result.text == "Resize the window."
-    assert [e.model_dump()["type"] for e in events] == ["llm.model_selected", "llm.token", "llm.usage"]
+    assert [e.model_dump()["type"] for e in events] == [
+        "llm.model_selected", "llm.progress", "llm.progress", "llm.token", "llm.usage",
+    ]
 
 
 @pytest.mark.parametrize("status,has_images,calls", [(413, False, 1), (400, True, 1), (413, True, 2)])
@@ -340,6 +367,8 @@ async def test_retry_after_partial_output(
     client.messages.stream.side_effect = [first, second, FakeStream(reply, _make_final())]
 
     result, events = await _chat(provider, _image_batch())
+    progress = [e for e in events if isinstance(e, LlmProgressEvent)]
+    assert sum(p.estimated_output_tokens == 0 for p in progress) == 3
     tokens = [event for event in events if isinstance(event, LlmTokenEvent)]
     assert [event.token for event in tokens[:2]] == ["窗口", "显示"]
     visible = ""

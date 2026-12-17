@@ -90,6 +90,19 @@ class LlmTokenEvent(BaseModel):
     ts: str
 
 
+class LlmProgressEvent(BaseModel):
+    type: Literal["llm.progress"] = "llm.progress"
+    run_id: str
+    input_tokens: int
+    cache_read_input_tokens: int
+    cache_creation_input_tokens: int
+    context_window: int
+    estimated_output_tokens: int = Field(
+        description="Cumulative estimate for this stream attempt, superseded by llm.usage"
+    )
+    ts: str
+
+
 class LlmUsageEvent(BaseModel):
     type: Literal["llm.usage"] = "llm.usage"
     run_id: str
@@ -225,6 +238,7 @@ Event = Annotated[
     | ToolCallFinishedEvent
     | ToolCallFailedEvent
     | LlmTokenEvent
+    | LlmProgressEvent
     | LlmUsageEvent
     | LlmModelSelectedEvent
     | LogLineEvent
