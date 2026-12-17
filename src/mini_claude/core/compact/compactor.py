@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mini_claude.core.bus.events import ContextCompactedEvent
+from mini_claude.core.compact.playwright_snapshots import compact_playwright_snapshots
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.messages import without_tool_images
 
@@ -110,7 +111,7 @@ class Compactor:
         provider: LLMProvider,
         focus: str = "",
     ) -> CompactionResult | None:
-        messages = [without_tool_images(msg) for msg in messages]
+        messages = [without_tool_images(msg) for msg in compact_playwright_snapshots(messages)]
         original_estimate = sum(
             len(str(m.get("content", ""))) for m in messages
         ) // 4  # 粗略 token 估算（字符数 / 4）

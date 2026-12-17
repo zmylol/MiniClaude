@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from mini_claude.core.bus.events import StepFinishedEvent, StepStartedEvent
+from mini_claude.core.compact.playwright_snapshots import compact_playwright_snapshots
 from mini_claude.core.context import ExecutionContext
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, STEP_BUDGET_HEADER, LLMProvider
@@ -76,10 +77,11 @@ class AgentLoop:
             )
 
             # 413 重试会就地替换截图，调用前判断是否需要隐藏异常正文及异常链。
-            has_images = any(without_tool_images(msg) != msg for msg in context.messages)
+            request = compact_playwright_snapshots(context.messages)
+            has_images = any(without_tool_images(msg) != msg for msg in request)
             try:
                 response = await self._provider.chat(
-                    messages=context.messages,
+                    messages=request,
                     tool_schemas=[] if final_step else self._registry.tool_schemas(),
                     bus=self._bus,
                     run_id=context.run_id,
@@ -98,9 +100,9 @@ class AgentLoop:
                 )
                 context.mark_failed("llm_error")
                 break
-
-            # 模型已读取上一轮的工具结果，后续请求只需保留这批截图的摘要。
-            context.messages[-1] = without_tool_images(context.messages[-1])
+            finally:
+                # 即使重试失败，也要同步最新的 413 错误或截图摘要，保留历史快照原文。
+                context.messages[-1] = without_tool_images(request[-1])
 
             # [observe] append assistant content blocks to context
             # thinking blocks must come first and be preserved verbatim for extended thinking mode

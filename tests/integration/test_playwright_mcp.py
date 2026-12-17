@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from mini_claude.core.compact.playwright_snapshots import compact_playwright_snapshots
 from mini_claude.core.config import McpServerConfig, get_config
+from mini_claude.core.context import ExecutionContext
 from mini_claude.core.mcp.server import McpServerManager
 
 
@@ -35,13 +37,14 @@ def test_background_tab_group(playwright_server: McpServerConfig) -> None:
     assert playwright_server.env["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] == ""
 
 
-# 在本机提供一个点击后会改变按钮文字的测试页面。
+# 在本机提供一个带有长列表且点击后会改变按钮文字的测试页面。
 async def _serve_page(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         if await reader.read(4096):
             writer.write(
                 b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n"
                 b"""<button onclick="this.textContent='Confirmed'">Start</button>"""
+                + b"".join(f"<button>Row {i}</button>".encode() for i in range(150))
             )
             await writer.drain()
     finally:
@@ -51,8 +54,8 @@ async def _serve_page(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
 
 @pytest.mark.integration
 @pytest.mark.skipif(os.environ.get("MINI_TEST_PLAYWRIGHT") != "1", reason="Requires npx and Chrome")
-# 功能：验证真实 Playwright MCP 可以直接使用导航返回的元素编号点击并读取结果。
-# 设计：用临时无头浏览器替代个人 Chrome，只访问本地测试页，检查两次调用的快照。
+# 功能：验证真实 Playwright 的导航和点击可复用元素编号，旧快照可压缩。
+# 设计：用隔离浏览器访问本地页面，检查真实返回格式及最新引用是否保留。
 async def test_playwright_navigate_and_click(playwright_server: McpServerConfig) -> None:
     playwright_server.args.remove("--extension")
     playwright_server.args.remove("--background")
@@ -71,5 +74,16 @@ async def test_playwright_navigate_and_click(playwright_server: McpServerConfig)
             assert ref and "Confirmed" not in page.content, page.content
             clicked = await tools["playwright__browser_click"].invoke({"target": ref.group(1)})
             assert not clicked.is_error and "Confirmed" in clicked.content, clicked.content
+
+            ctx = ExecutionContext(run_id="test", goal="Click Start", max_steps=3)
+            for action, result in [("navigate", page), ("click", clicked)]:
+                ctx.add_assistant_message([{
+                    "type": "tool_use", "id": action, "name": f"playwright__browser_{action}",
+                }])
+                ctx.add_tool_result(action, result.content)
+            request = compact_playwright_snapshots(ctx.messages)
+            old = request[2]["content"][0]["content"]
+            assert "Start" in old and "Row 100" not in old
+            assert request[-1]["content"][0]["content"] == clicked.content
         finally:
             await manager.stop_all()
