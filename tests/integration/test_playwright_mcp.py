@@ -30,6 +30,7 @@ def test_background_tab_group(playwright_server: McpServerConfig) -> None:
     assert "--extension" in args and "--background" in args
     assert args[args.index("--session-name") + 1] == "MiniClaude"
     assert args[args.index("--session-color") + 1] == "orange"
+    assert args[args.index("--cdp-timeout") + 1] == "90000"
     assert not {"--headless", "--isolated", "--no-tab-group", "--close-tabs-on-disconnect"} & set(args)
     assert playwright_server.env["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] == ""
 

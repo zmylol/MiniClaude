@@ -7,7 +7,7 @@ from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from PIL import Image
@@ -22,6 +22,7 @@ from mini_claude.core.loop import AgentLoop
 from mini_claude.core.mcp.client import McpClient, McpServerUnavailableError, McpToolDef
 from mini_claude.core.mcp.server import McpServerManager
 from mini_claude.core.mcp.tool import McpTool
+from mini_claude.core.tools.invocation import invoke_tool
 from mini_claude.core.tools.registry import ToolRegistry
 
 
@@ -49,6 +50,42 @@ async def test_mcp_allowed_tools(
     await manager.start_all(get_config().mcp.servers)
     connect.assert_awaited_once()
     assert [t.name for t in manager.get_tools()] == [f"web__{name}" for name in expected]
+
+
+@pytest.mark.parametrize(("tool_name", "expected"), [("browser_tabs", 115), ("read_file", 30)])
+# 功能：浏览器工具留出手动批准连接的时间，其他 MCP 工具保持原超时
+# 设计：捕获实际读响应的超时值，用预填的响应完成请求，无需真实等待
+async def test_browser_approval_timeout(
+    monkeypatch: pytest.MonkeyPatch, tool_name: str, expected: int,
+) -> None:
+    client = McpClient()
+    monkeypatch.setattr(client, "_write_line", AsyncMock())
+    client._reader = asyncio.StreamReader()
+    client._reader.feed_data(b'{"id":1,"result":{"content":[]}}\n')
+    with patch("asyncio.timeout", wraps=asyncio.timeout) as timeout:
+        await client.call_tool(tool_name, {})
+    timeout.assert_called_once_with(expected)
+
+
+@pytest.mark.parametrize("disconnect_on_write", [False, True])
+# 功能：浏览器点击发出后如果没有收到回复，不自动重复执行
+# 设计：模拟发送过程中断线或等待回复超时，确认只写入一次请求
+async def test_no_repeat_click_after_lost_response(
+    monkeypatch: pytest.MonkeyPatch, disconnect_on_write: bool,
+) -> None:
+    client = McpClient()
+    writes = AsyncMock(side_effect=ConnectionResetError("reset") if disconnect_on_write else None)
+    monkeypatch.setattr(client, "_write_line", writes)
+    monkeypatch.setattr(client, "_read_line", AsyncMock(side_effect=McpServerUnavailableError("timeout")))
+    monkeypatch.setattr("mini_claude.core.tools.invocation._RETRY_BASE_S", 0)
+    tool = McpTool(client, "playwright", McpToolDef("browser_click", ""))
+    registry = ToolRegistry()
+    registry.register(tool)
+    call = ToolCallBlock("one", tool.name, {"target": "e1"})
+    result = await invoke_tool(registry, call, EventBus(), "test")
+    assert result.is_error and "may have completed" in result.content
+    assert ("reset" if disconnect_on_write else "timeout") in result.content
+    writes.assert_awaited_once()
 
 
 def _make_tool(

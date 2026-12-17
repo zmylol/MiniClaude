@@ -121,7 +121,13 @@ class McpClient:
 
     # 纯文本结果沿用字符串；含图结果按原顺序转成 Messages API 内容块。
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> ToolContent:
-        response = await self._call("tools/call", {"name": name, "arguments": arguments})
+        try:
+            response = await self._call("tools/call", {"name": name, "arguments": arguments})
+        except (McpServerUnavailableError, OSError) as exc:
+            # 连接中断时无法确认操作是否已生效，避免自动重放点击等操作。
+            raise McpToolError(
+                f"{exc}. Action may have completed. Check its effect before retrying."
+            ) from exc
         items = response.get("content", [])
         if not any(item.get("type") == "image" for item in items):
             text = "\n".join(str(item["text"]) for item in items if item.get("type") == "text")
@@ -200,10 +206,12 @@ class McpClient:
         req_id = self._id
         req_id_str = str(req_id)
         request = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+        # Playwright 首次操作可能先等 90 秒授权，再用 20 秒导航。外层工具限时 120 秒。
+        browser_call = method == "tools/call" and params["name"].startswith("browser_")
         async with self._lock:
             await self._write_line(json.dumps(request))
             while True:
-                line = await self._read_line()
+                line = await self._read_line(115 if browser_call else 30)
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
@@ -245,12 +253,12 @@ class McpClient:
             await w.drain()
 
     # 读取一条消息；超长行只报错一次，后续读取会丢弃该行直到换行符。
-    async def _read_line(self) -> str:
+    async def _read_line(self, timeout_s: float) -> str:
         reader = self._reader
         if reader is None:
             raise McpServerUnavailableError("reader unavailable")
         try:
-            async with asyncio.timeout(30):
+            async with asyncio.timeout(timeout_s):
                 while True:
                     try:
                         data = await reader.readuntil(b"\n")
