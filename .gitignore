@@ -16,3 +16,4 @@ uv.lock
 .DS_Store
 *.log
 workspace/
+/.archify/**/*.json
