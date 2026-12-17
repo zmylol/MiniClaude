@@ -66,6 +66,31 @@ async def test_foreground_returns_result(tmp_path: Path) -> None:
     assert "analysis complete" in result.content
 
 
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("blocked", [False, True])
+# 功能：前后台子任务受阻或失败时保留说明，且不会触发工具层自动重试
+# 设计：分别模拟带未完成标记的回复和模型异常，等待后台任务结束后比较两种入口的结果
+async def test_unsuccessful_subagent_result(tmp_path: Path, background: bool, blocked: bool) -> None:
+    partial = "[未完成] 需要登录后继续。"
+    provider = _make_provider(partial)
+    if not blocked:
+        provider.chat.side_effect = RuntimeError("connection lost")
+    tool, registry, _ = _make_tool(tmp_path, provider)
+    result = await tool.invoke({
+        "description": "读取网页",
+        "prompt": "读取页面标题",
+        "run_in_background": background,
+    })
+    if background:
+        run_id = result.content.split("run_id=")[1].split(".")[0]
+        entry = registry.get(run_id)
+        assert entry is not None
+        await asyncio.wait_for(entry[0], timeout=5.0)
+        result = await AgentResultTool(registry).invoke({"run_id": run_id})
+    assert result.is_error and result.error_type == "tool_error"
+    assert (partial if blocked else "llm_error") in result.content
+
+
 # 功能：后台模式应立即返回含 run_id 的消息，不阻塞等待子 agent
 # 设计：run_in_background=true 后验证返回消息含 "run_id=" 并且任务注册表已有对应条目
 @pytest.mark.asyncio

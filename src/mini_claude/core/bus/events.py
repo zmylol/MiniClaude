@@ -21,7 +21,7 @@ class RunStartedEvent(BaseModel):
 class RunFinishedEvent(BaseModel):
     type: Literal["run.finished"] = "run.finished"
     run_id: str
-    status: str  # "success" | "failed"
+    status: str  # "success" | "blocked" | "failed"
     reason: str | None = None  # "exceeded_max_steps" | "cancelled" | "llm_error" | ...
     steps: int
     ts: str
@@ -194,7 +194,7 @@ class SubagentFinishedEvent(BaseModel):
     type: Literal["subagent.finished"] = "subagent.finished"
     run_id: str
     parent_run_id: str
-    status: str          # "success" | "failed"
+    status: str          # "success" | "blocked" | "failed"
     ts: str
 
 

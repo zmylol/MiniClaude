@@ -490,6 +490,7 @@ class MiniTuiApp(App[None]):
     Static.run-header { color: $text-muted; padding: 1 2 0 2; }
     Static.step-divider { color: $text-muted; padding: 0 2; }
     Static.run-ok { color: green; padding: 0 2 1 2; }
+    Static.run-blocked { color: yellow; padding: 0 2 1 2; }
     Static.run-err { color: red; padding: 0 2 1 2; }
     Static.usage { padding: 0 2; }
     Static.log-line { padding: 0 2; }
@@ -924,6 +925,11 @@ class MiniTuiApp(App[None]):
                     f"[dim]└─[/dim] [bold green]✓[/bold green] {desc_part}",
                     classes="log-line",
                 ))
+            elif status == "blocked":
+                self._append(Static(
+                    f"[dim]└─[/dim] [bold yellow]⚠ blocked[/bold yellow] {desc_part}",
+                    classes="log-line",
+                ))
             else:
                 self._append(Static(
                     f"[dim]└─[/dim] [bold red]✗[/bold red] {desc_part}",
@@ -973,6 +979,11 @@ class MiniTuiApp(App[None]):
                 self._append(Static(
                     f"[bold green]✓ completed[/bold green]  [dim]{steps} steps[/dim]",
                     classes="run-ok",
+                ))
+            elif status == "blocked":
+                self._append(Static(
+                    f"[bold yellow]⚠ blocked[/bold yellow]  [dim]{steps} steps[/dim]",
+                    classes="run-blocked",
                 ))
             else:
                 detail = f"  [dim]{reason}[/dim]" if reason else ""

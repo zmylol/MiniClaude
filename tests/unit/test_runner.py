@@ -135,6 +135,20 @@ async def test_run_finished_event_published_on_success(tmp_path: Path) -> None:
     assert finished.status == "success"  # type: ignore[attr-defined]
 
 
+# 功能：受阻的任务将 blocked 和原因传递给订阅者
+# 设计：用提前结束的模型回复走完整 runner 路径，确认事件与返回的结果一致
+async def test_incomplete_run_publishes_blocked(tmp_path: Path) -> None:
+    text = "[未完成] 浏览器连接需要审批。"
+    provider = _CapturingProvider(LlmResponse(stop_reason="end_turn", text=text))
+    runner = AgentRunner(_config(), provider=provider, runs_dir=tmp_path)
+    outcome = await runner.run_and_capture("连接浏览器")
+    assert (outcome.status, outcome.reason, outcome.result) == ("blocked", "incomplete", text)
+    path = next(tmp_path.rglob("events.jsonl"))
+    finished = json.loads(path.read_text().splitlines()[-1])
+    assert finished["type"] == "run.finished"
+    assert (finished["status"], finished["reason"]) == ("blocked", "incomplete")
+
+
 # 功能：验证步数耗尽时 run.finished 携带 failed 状态和正确的失败原因
 # 设计：LoopingProvider + max_steps=2 触发失败路径，确认 runner 在失败终止路径同样发布 finished 事件
 async def test_run_finished_event_published_on_max_steps(tmp_path: Path) -> None:

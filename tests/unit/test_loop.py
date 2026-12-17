@@ -179,6 +179,32 @@ async def test_incomplete_final_answer_with_override() -> None:
     assert (ctx.status, ctx.reason, ctx.result) == ("failed", "exceeded_max_steps", partial)
 
 
+# 功能：普通轮次明确未完成时报告受阻，保留原文，不把工具失败直接判成任务失败
+# 设计：让自定义角色先调用不可用工具再说明阻塞，覆盖前导空白与自定义提示覆盖
+async def test_incomplete_before_limit_is_blocked() -> None:
+    partial = "  [未完成] 等待 Chrome 授权。"
+    provider = _MockProvider([
+        LlmResponse(stop_reason="tool_use", tool_calls=[_tc("missing")]),
+        LlmResponse(stop_reason="end_turn", text=partial),
+    ])
+    loop, _ = _make_loop(provider)
+    ctx = _ctx(max_steps=100)
+    ctx.system_prompt_override = "Custom role"
+    await loop.run(ctx)
+    assert all("[未完成]" in prompt for prompt in provider.prompts)
+    assert (ctx.status, ctx.reason, ctx.result) == ("blocked", "incomplete", partial)
+    assert ctx.messages[-1]["content"][0]["text"] == partial
+
+
+# 功能：普通轮次没有有效回答时不报告成功
+# 设计：用纯空白模拟没有可显示内容的 end_turn，区分空回答和步数耗尽
+async def test_empty_answer_before_limit_fails() -> None:
+    loop, _ = _make_loop(_MockProvider([LlmResponse(stop_reason="end_turn", text="  ")]))
+    ctx = _ctx()
+    await loop.run(ctx)
+    assert (ctx.status, ctx.reason) == ("failed", "empty_response")
+
+
 @pytest.mark.parametrize(("reason", "text"), [("end_turn", " "), ("max_tokens", "partial")])
 # 功能：最后一轮空回答或被截断时保留现有文字，避免误报成功
 # 设计：分别模拟空结束与输出超限，核对失败原因和可见结果
@@ -301,7 +327,7 @@ async def test_step_counter_increments_across_steps() -> None:
     provider = _MockProvider([
         LlmResponse(stop_reason="tool_use", tool_calls=[_tc()]),
         LlmResponse(stop_reason="tool_use", tool_calls=[_tc()]),
-        LlmResponse(stop_reason="end_turn"),
+        LlmResponse(stop_reason="end_turn", text="done"),
     ])
     registry = ToolRegistry()
     registry.register(_EchoTool())

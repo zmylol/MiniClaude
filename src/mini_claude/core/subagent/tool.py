@@ -37,6 +37,17 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+# 前后台使用相同的终态，受阻或失败时保留说明并避免自动重跑子任务。
+def _subagent_result(context: ExecutionContext) -> ToolResult:
+    if context.status == "success":
+        return ToolResult(content=context.result or "Subagent completed with no text output.")
+    return ToolResult(
+        content=context.result or f"Subagent {context.status} (reason={context.reason})",
+        is_error=True,
+        error_type="tool_error",
+    )
+
+
 class SpawnAgentParams(BaseModel):
     model_config = ConfigDict(extra="ignore")
     description: str
@@ -183,18 +194,7 @@ class SpawnAgentTool(BaseTool):
             )
         )
 
-        if child_context.status == "success":
-            return ToolResult(
-                content=child_context.result or "Subagent completed with no text output."
-            )
-        return ToolResult(
-            content=(
-                child_context.result
-                or f"Subagent failed (status={child_context.status}, reason={child_context.reason})"
-            ),
-            is_error=True,
-            error_type="runtime_error",
-        )
+        return _subagent_result(child_context)
 
     # 后台任务协程：写事件文件，运行 loop，发布完成事件
     async def _run_background(
@@ -325,4 +325,4 @@ class AgentResultTool(BaseTool):
                 is_error=True,
                 error_type="runtime_error",
             )
-        return ToolResult(content=context.result or "Subagent completed with no text result.")
+        return _subagent_result(context)

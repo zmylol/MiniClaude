@@ -121,6 +121,19 @@ def test_run_finished_success_shows_completed() -> None:
     assert "green" in rendered
 
 
+# 功能：主任务和子任务受阻时分别显示黄色 blocked 状态
+# 设计：直接投递两类结束事件，防止受阻被显示为已完成或执行失败
+def test_blocked_run_and_subagent_show_blocked() -> None:
+    app = MiniTuiApp("127.0.0.1", 9999)
+    appended: list[Widget] = []
+    app._append = appended.append  # type: ignore[method-assign]
+    for event in ("subagent.finished", "run.finished"):
+        app._handle_event({"type": event, "run_id": "r", "status": "blocked", "steps": 2})
+    assert len(appended) == 2
+    for block in appended:
+        assert "blocked" in block.content and "yellow" in block.content
+
+
 # 功能：验证 run.finished failed 追加包含 "failed" 和 red 的 widget
 # 设计：与 success 对称，检查颜色标记差异
 def test_run_finished_failed_shows_red() -> None:

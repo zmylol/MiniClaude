@@ -17,7 +17,7 @@ class ExecutionContext:
     project_context: str = ""
     messages: list[dict[str, Any]] = field(default_factory=list)
     step: int = 0
-    status: str = "running"  # "running" | "success" | "failed"
+    status: str = "running"  # "running" | "success" | "blocked" | "failed"
     reason: str | None = None
     result: str = ""
     # skill 或 subagent 角色可覆盖默认 system prompt
@@ -81,6 +81,11 @@ class ExecutionContext:
     # 将 run 标记为成功
     def mark_success(self) -> None:
         self.status = "success"
+
+    # 提前结束且模型明确报告未完成时保留受阻状态
+    def mark_blocked(self) -> None:
+        self.status = "blocked"
+        self.reason = "incomplete"
 
     # 将 run 标记为失败并记录原因
     def mark_failed(self, reason: str) -> None:

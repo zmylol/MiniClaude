@@ -29,16 +29,17 @@ def _system_prompt(context: ExecutionContext) -> str:
     remaining = context.max_steps - context.step + 1
     budget = f"Step {context.step}/{context.max_steps}. {remaining} remaining including this step. "
     if remaining == 1:
-        budget += (
-            "Final answer only. Use the evidence already collected. If the task is incomplete, "
-            f"start with {_INCOMPLETE} and state what is done and what remains."
-        )
+        budget += "Final answer only. Use the evidence already collected."
     elif remaining == 2:
         budget += "Last chance to use tools. Only request essential evidence or actions."
     elif remaining <= 5:
         budget += "Avoid exploration. Focus on the core goal and reserve one step to answer."
     else:
         budget += "Reserve one step for the final answer."
+    budget += (
+        f" If you stop before achieving the goal, start your final answer with {_INCOMPLETE} "
+        "and explain what is done, what remains, and any blocker."
+    )
     return context.system_prompt(DEFAULT_SYSTEM_PROMPT) + STEP_BUDGET_HEADER + budget
 
 
@@ -153,6 +154,10 @@ class AgentLoop:
                 text = context.result.strip()
                 if final_step and (not answered or not text or text.startswith(_INCOMPLETE)):
                     context.mark_failed("exceeded_max_steps")
+                elif not text:
+                    context.mark_failed("empty_response")
+                elif text.startswith(_INCOMPLETE):
+                    context.mark_blocked()
                 else:
                     context.mark_success()
 
