@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from mini_claude.core.bus.events import StepFinishedEvent, StepStartedEvent
 from mini_claude.core.compact.playwright_snapshots import compact_playwright_snapshots
@@ -11,6 +12,8 @@ from mini_claude.core.context import ExecutionContext
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, STEP_BUDGET_HEADER, LLMProvider
 from mini_claude.core.llm.messages import without_tool_images
+from mini_claude.core.llm.types import ToolCallBlock
+from mini_claude.core.tools.base import ToolResult
 from mini_claude.core.tools.invocation import invoke_tool
 from mini_claude.core.tools.registry import ToolRegistry
 
@@ -22,6 +25,54 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _INCOMPLETE = "[未完成]"
+_READS = {
+    "read_file", "list_dir", "read_window", "playwright__browser_snapshot",
+    "playwright__browser_take_screenshot",
+}
+_POLLING = {"agent_result", "task_get", "task_list", "playwright__browser_wait_for"}
+
+
+class _Observation(NamedTuple):
+    tool: str
+    params: dict[str, object]
+    failed: bool
+    fingerprint: int
+
+
+# 只比较失败和只读操作，截图只保留进程内指纹，避免在移除图片后继续引用原图。
+def _observe(call: ToolCallBlock, result: ToolResult) -> _Observation | None:
+    if call.name in _POLLING or (not result.is_error and call.name not in _READS):
+        return None
+    text = result.content
+    if call.name == "playwright__browser_snapshot":
+        text = re.sub(r"(?m)^### Snapshot r\d+$", "### Snapshot", text)
+    parts = tuple(
+        block.get("source", {}).get("data") if block["type"] == "image" else block.get("text")
+        for block in result.content_blocks or ()
+    )
+    fingerprint = hash((result.error_type, text, parts))
+    return _Observation(call.name, call.input, result.is_error, fingerprint)
+
+
+# 仅在整轮操作和结果重复时提醒，参数、页面内容和错误正文不进入系统提示。
+def _execution_feedback(recent: list[list[_Observation]]) -> str:
+    if len(recent) < 2:
+        return ""
+    failed = any(item.failed for item in recent[-1])
+    if failed and recent[-1] == recent[-2]:
+        reason = "The same operation failed twice with the same error."
+    elif failed and len(recent) == 4 and recent[:2] == recent[2:] and any(
+        item.failed for item in recent[-2]
+    ):
+        reason = "The same two failing steps have repeated."
+    elif len(recent) >= 3 and recent[-1] == recent[-2] == recent[-3]:
+        reason = "Three consecutive reads returned the same information."
+    else:
+        return ""
+    return (
+        f"\n\n## Execution feedback\n{reason} Use the evidence you have, change approach, "
+        "or report the blocker. Do not repeat the same steps unchanged."
+    )
 
 
 # 在角色提示和记忆之后追加当前预算，最后一轮只允许基于已有证据回答。
@@ -70,6 +121,7 @@ class AgentLoop:
 
     # 驱动 plan→act→observe 循环直到上下文终止；CancelledError 向上传播
     async def run(self, context: ExecutionContext) -> None:
+        recent: list[list[_Observation]] = []
         while not context.is_done():
             context.step += 1
             final_step = context.step >= context.max_steps
@@ -80,6 +132,7 @@ class AgentLoop:
             # 413 重试会就地替换截图，调用前判断是否需要隐藏异常正文及异常链。
             request = compact_playwright_snapshots(context.messages)
             has_images = any(without_tool_images(msg) != msg for msg in request)
+            feedback = "" if final_step else _execution_feedback(recent)
             try:
                 response = await self._provider.chat(
                     messages=request,
@@ -87,7 +140,7 @@ class AgentLoop:
                     bus=self._bus,
                     run_id=context.run_id,
                     step=context.step,
-                    system=_system_prompt(context),
+                    system=_system_prompt(context) + feedback,
                 )
             except asyncio.CancelledError:
                 context.mark_failed("cancelled")
@@ -119,6 +172,7 @@ class AgentLoop:
 
             # [act] execute each requested tool; errors become tool results so loop continues
             received_images = False
+            observations: list[_Observation] = []
             if final_step and response.tool_calls:
                 # 即使模型忽略限制，也不执行操作，并为会话历史补齐工具结果。
                 for tc in response.tool_calls:
@@ -134,6 +188,9 @@ class AgentLoop:
                     )
                     if result.content_blocks:
                         received_images = True
+                    observation = _observe(tc, result)
+                    if observation is not None:
+                        observations.append(observation)
                     context.add_tool_result(
                         tc.id, result.content_blocks or result.content, is_error=result.is_error
                     )
@@ -147,6 +204,11 @@ class AgentLoop:
                         "Please break the task into smaller steps and try again.",
                         is_error=True,
                     )
+
+            if observations and len(observations) == len(response.tool_calls):
+                recent = [*recent[-3:], observations]
+            else:
+                recent = []
 
             answered = response.stop_reason == "end_turn" and not response.tool_calls
             if answered or final_step:

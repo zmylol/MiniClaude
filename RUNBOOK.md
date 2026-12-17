@@ -18,6 +18,10 @@ uv run mini-core
 模型提前结束时，回答以 `[未完成]` 开头会显示 `blocked`，空回答会报告 `empty_response`。
 最后一步仍未完成时，系统保留已有回答并报告 `exceeded_max_steps`。单次工具失败后仍可继续尝试其他方法。
 
+连续两轮出现相同失败、两种失败交替重复两遍，或连续三轮读取相同内容时，
+系统会提醒模型调整做法或说明阻塞原因。提醒不额外占用步数，也不会强制停止任务。
+等待和任务状态查询不参与判断。
+
 ### 使用 Playwright 操作网页
 
 1. 在 Chrome 默认个人资料里安装微软的 [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)（后台模式需要 0.5.0 或更高版本）。

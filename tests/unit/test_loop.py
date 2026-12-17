@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
@@ -147,6 +148,68 @@ async def test_step_budget_and_final_answer() -> None:
     assert provider.schemas == [registry.tool_schemas()] * 5 + [[]]
     assert (ctx.step, ctx.status, ctx.result) == (6, "success", "done")
     assert "Step 6/6" not in str(ctx.messages)
+
+
+@pytest.mark.parametrize(("name", "args", "outputs", "failed", "warn_at"), [
+    ("read_file", "aa", ["denied"] * 2, True, [3]),
+    ("read_file", "abab", ["denied"] * 4, True, [5]),
+    ("read_file", "aab", ["denied"] * 3, True, [3]),
+    ("read_file", "aa", ["denied", "missing"], True, []),
+    ("read_file", "aaa", ["data"] * 3, False, [4]),
+    ("read_file", "aaa", ["data", "data", "new"], False, []),
+    ("playwright__browser_snapshot", "aaa", [f"### Snapshot r{i}\npage" for i in range(3)], False, [4]),
+    ("playwright__browser_wait_for", "aaa", ["timeout"] * 3, True, []),
+    ("agent_result", "aaa", ["still running"] * 3, False, []),
+    ("write_file", "aaa", ["ok"] * 3, False, []),
+])
+# 功能：识别连续失败、交替失败和重复读取，忽略进展、等待及轮询
+# 设计：逐轮改变参数、结果或工具，核对提醒轮次，并确保反馈不进入消息历史
+async def test_execution_feedback(
+    name: str, args: str, outputs: list[str], failed: bool, warn_at: list[int],
+) -> None:
+    calls = [_tc(name, {"msg": arg}, str(i)) for i, arg in enumerate(args)]
+    provider = _MockProvider([
+        *(LlmResponse(stop_reason="tool_use", tool_calls=[call]) for call in calls),
+        LlmResponse(stop_reason="end_turn", text="done"),
+    ])
+    registry = ToolRegistry()
+    tool = _EchoTool()
+    tool.name = name
+    tool.invoke = AsyncMock(side_effect=[
+        ToolResult(output, is_error=failed, error_type="tool_error" if failed else None)
+        for output in outputs
+    ])
+    registry.register(tool)
+    loop, _ = _make_loop(provider, registry)
+    ctx = _ctx(max_steps=100)
+    await loop.run(ctx)
+    assert [i for i, prompt in enumerate(provider.prompts, 1) if "## Execution feedback" in prompt] == warn_at
+    assert "## Execution feedback" not in str(ctx.messages)
+    assert ctx.status == "success" and ctx.step == len(calls) + 1
+
+
+@pytest.mark.parametrize("changed", [False, True])
+# 功能：窗口截图依照实际图像判断是否重复，不将图像或参数写入系统提示
+# 设计：固定窗口与截图说明，只修改最后一张图片内容，防止仅比较摘要误判
+async def test_window_feedback_compares_images(changed: bool) -> None:
+    tool = _EchoTool()
+    tool.name = "read_window"
+    tool.invoke = AsyncMock(side_effect=[
+        ToolResult("Captured window", content_blocks=[
+            {"type": "image", "source": {"media_type": "image/png", "data": data}}
+        ]) for data in ["secret", "secret", "new" if changed else "secret"]
+    ])
+    registry = ToolRegistry()
+    registry.register(tool)
+    provider = _MockProvider([
+        *(LlmResponse(stop_reason="tool_use", tool_calls=[_tc(tool.name, {"app": "private_app"}, str(i))])
+          for i in range(3)),
+        LlmResponse(stop_reason="end_turn", text="done"),
+    ])
+    loop, _ = _make_loop(provider, registry)
+    await loop.run(_ctx())
+    assert ("## Execution feedback" in provider.prompts[-1]) == (not changed)
+    assert "secret" not in provider.prompts[-1] and "private_app" not in provider.prompts[-1]
 
 
 # 功能：单步任务禁止执行工具，即使模型无视限制也不能产生副作用
