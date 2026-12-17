@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from mini_claude.core.bus.events import LlmTokenEvent
 from mini_claude.core.events.bus import EventBus
+from mini_claude.core.llm.base import STEP_BUDGET_HEADER
 from mini_claude.core.llm.provider import AnthropicProvider
 from mini_claude.core.llm.types import LlmResponse
 
@@ -106,6 +107,24 @@ async def _chat(
 
 
 # --- tests -------------------------------------------------------------------
+
+
+# 功能：每轮步数变化不影响静态提示词的缓存，最后一轮不发送工具定义
+# 设计：捕获发给 SDK 的两轮请求，比较系统提示断点和动态预算
+async def test_budget_outside_cached_system_prompt() -> None:
+    provider, client = _make_provider()
+    for step in (1, 2):
+        await provider.chat(
+            [], [], EventBus(), "run", step=step,
+            system=f"Static instructions{STEP_BUDGET_HEADER}Step {step}/2",
+        )
+    first, last = [call.kwargs for call in client.messages.stream.call_args_list]
+    assert first["system"][0] == last["system"][0] == {
+        "type": "text", "text": "Static instructions", "cache_control": {"type": "ephemeral"},
+    }
+    assert first["system"][1] != last["system"][1]
+    assert last["system"][1] == {"type": "text", "text": f"{STEP_BUDGET_HEADER}Step 2/2"}
+    assert "tools" not in last
 
 
 # 功能：验证每次 chat 调用都发布携带模型名和路由策略的 llm.model_selected 事件

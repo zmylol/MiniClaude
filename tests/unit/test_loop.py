@@ -143,6 +143,7 @@ async def test_step_budget_and_final_answer() -> None:
     assert "Avoid exploration" in provider.prompts[1]
     assert "Last chance to use tools" in provider.prompts[-2]
     assert "Final answer only" in provider.prompts[-1]
+    assert "read_window" in provider.prompts[0] and "playwright__" in provider.prompts[0]
     assert provider.schemas == [registry.tool_schemas()] * 5 + [[]]
     assert (ctx.step, ctx.status, ctx.result) == (6, "success", "done")
     assert "Step 6/6" not in str(ctx.messages)
