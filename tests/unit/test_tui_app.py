@@ -9,7 +9,6 @@ from mini_claude.tui.app import (
     LLMStreamBlock,
     MiniTuiApp,
     ToolCallBlock,
-    _param_summary,
     _preview,
 )
 
@@ -21,12 +20,68 @@ def test_preview_truncates() -> None:
     assert _preview("ab", 5) == "ab"
 
 
-# 功能：验证工具参数摘要优先展示工具最关键字段
-# 设计：覆盖 read_file/bash/note_save 三类常见工具，避免工具块摘要退化成整段 JSON
-def test_param_summary_prefers_key_fields() -> None:
-    assert _param_summary("read_file", {"path": "README.md"}) == "path='README.md'"
-    assert _param_summary("bash", {"command": "echo hi", "timeout": 1}) == "command='echo hi'"
-    assert _param_summary("note_save", {"content": "Python 3.12"}) == "content='Python 3.12'"
+# 功能：窄屏首屏不滚动，连接状态和输入框可见，放宽窗口后恢复显示会话编号。
+# 设计：在同一会话里调整终端宽度，检查实际布局，防止长编号挤掉状态或截断快捷键。
+async def test_welcome_fits_narrow_terminal_and_resizes() -> None:
+    app = MiniTuiApp("127.0.0.1", 7437)
+    app._session_id = "sess-4c856890b73a"
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test(size=(40, 14)) as pilot:
+            app._handle_event({"type": "session.waiting_for_input", "session_id": app._session_id})
+            await pilot.pause()
+            assert app.query_one("#banner").display
+            assert app.query_one("#log-view").max_scroll_y == 0
+            assert not app.query_one("#session").display
+            assert app.query_one("#state").region.right <= 40
+            assert app.query_one("#prompt").region.bottom < 14
+            await pilot.resize_terminal(79, 14)
+            assert app.query_one("#log-view").max_scroll_y == 0
+            await pilot.resize_terminal(80, 24)
+            session = app.query_one("#session")
+            assert session.display and app._session_id in session.visual.plain
+            assert session.region.right <= app.query_one("#state").region.x
+
+
+# 功能：回放或外部任务的首条记录也能让欢迎区退场，不占用聊天记录的空间。
+# 设计：跳过本地输入，直接注入任务事件，检查首条记录在短窗口中的位置。
+async def test_first_run_replaces_welcome() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test(size=(48, 12)) as pilot:
+            app._handle_event({"type": "run.started", "run_id": "r", "goal": "查看文件"})
+            await pilot.pause()
+            assert not app.query_one("#banner").display
+            assert app.query_one("#log-view").max_scroll_y == 0
+            assert app.query_one(".run-header").region.bottom <= app.query_one("#prompt").region.y
+
+
+# 功能：工具默认只显示单行摘要，点击三角可展开运行参数、查看错误并再次收起
+# 设计：在小终端末行展开运行中的工具，模拟长错误返回，再分别点击详情与摘要验证折叠范围
+async def test_tool_triangle_toggles_details_while_running() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test(size=(80, 16)) as pilot:
+            name = "mcp_server_" + "x" * 80
+            block = ToolCallBlock(name, {"command": "echo hello"})
+            app._append(block)
+            await pilot.pause()
+            summary = block.query_one(".summary")
+            detail = block.query_one(".detail")
+            assert block.size.height == 1 and not detail.display
+            assert summary.visual.plain == f"▸ running  {name}"
+
+            await pilot.click(summary)
+            assert detail.display and "echo hello" in detail.visual.plain
+            assert summary.visual.plain == f"▾ running  {name}"
+            block.set_result("oops\n" * 25, 42, is_error=True)
+            await pilot.pause()
+            assert summary.visual.plain == f"▾ failed  {name}"
+            assert "oops" in detail.visual.plain and "42ms" in detail.visual.plain
+            await pilot.click(detail)
+            assert detail.display
+            await pilot.click(summary)
+            assert block.size.height == 1 and not detail.display
+            assert summary.visual.plain == f"▸ failed  {name}"
 
 
 # 功能：验证 llm.token 事件累积到 LLMStreamBlock，不连续 token 各自新开一块
@@ -43,6 +98,22 @@ def test_llm_tokens_accumulate_in_block() -> None:
     assert len(appended) == 1  # same block reused
     assert isinstance(appended[0], LLMStreamBlock)
     assert appended[0]._text == "Hello world"  # type: ignore[attr-defined]
+
+
+# 功能：后台进度单独显示为纯文本，不中断主模型的流式正文或改变用量。
+# 设计：在同一任务的两段正文之间插入含标记的汇报，检查实际渲染、文本块和状态行。
+async def test_run_progress_keeps_stream_and_usage_intact() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test():
+            app._handle_event({"type": "llm.token", "run_id": "r", "token": "Hello"})
+            usage = app.query_one("#usage").visual.plain
+            message = "正在检查 [red]测试[/red] 结果。"
+            app._handle_event({"type": "run.progress", "run_id": "r", "message": message})
+            assert app.query_one("#log-view .run-progress").visual.plain == message
+            assert app.query_one("#usage").visual.plain == usage
+            app._handle_event({"type": "llm.token", "run_id": "r", "token": " world"})
+            assert app.query_exactly_one(LLMStreamBlock).content == "Hello world"
 
 
 # 功能：重试改写只替换当前任务的半句话，保留同时输出的其他任务。
@@ -227,6 +298,28 @@ async def test_input_submit_appends_user_turn_and_disables_prompt() -> None:
     assert str(appended[0].content) == "> hello"
 
 
+# 功能：本地输入的长问题只显示一次，任务标题保留编号，其他来源的目标照常显示。
+# 设计：在提交和回显之间插入另一任务，再投递同名外部任务，验证按完整内容去重且只生效一次。
+async def test_local_question_is_not_repeated_in_run_header() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    app._session_id = "chat"
+    app._client = AsyncMock()
+    question = "比较两篇文章的论点和依据。" * 10
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test() as pilot:
+            app._handle_event({"type": "session.waiting_for_input", "session_id": "chat"})
+            app._prompt().text = question
+            await pilot.press("enter")
+            for run, goal in [("other", "其他任务"), ("local", question), ("later", question)]:
+                app._handle_event({"type": "run.started", "run_id": run, "goal": goal})
+            await pilot.pause()
+            assert app.query_one(".user-turn").visual.plain == "> " + question
+            headers = [widget.visual.plain for widget in app.query(".run-header")]
+            assert "其他任务" in headers[0]
+            assert headers[1] == "run  local"
+            assert question[:96] in headers[2]
+
+
 # 功能：其他会话结束或等待输入时，当前聊天的输入框和忙碌状态保持不变。
 # 设计：挂载真实 TUI，交错投递本会话、一次性任务和另一聊天的状态事件。
 async def test_only_current_session_controls_prompt() -> None:
@@ -260,3 +353,111 @@ def test_unknown_event_silently_ignored() -> None:
 
     app._handle_event({"type": "some.unknown.type", "run_id": "r", "ts": "t"})
     assert appended == []
+
+
+# 功能：推理、正文和多步工具调用共用输入框上方的一行用量，结算时替换估算值。
+# 设计：交错投递快照和正文，核对输入缓存、当前窗口占比、累计输出以及真实挂载位置。
+async def test_live_usage_reuses_one_line_across_steps() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test(size=(80, 18)) as pilot:
+            line = app.query_one("#usage")
+            assert not line.display
+            app._handle_event({"type": "run.started", "run_id": "r"})
+            counts = dict(run_id="r", input_tokens=100, cache_read_input_tokens=80,
+                          cache_creation_input_tokens=20)
+            progress = dict(type="llm.progress", context_window=1000, **counts)
+            app._handle_event({**progress, "estimated_output_tokens": 10})
+            await pilot.pause()
+            assert line.display and line.size.height == 1
+            assert app.query_one("#log-view").region.bottom == line.region.y
+            assert line.region.bottom <= app.query_one("#prompt").region.y
+            assert "out ≈10" in line.visual.plain and "ctx ≈21.00%" in line.visual.plain
+            app._handle_event({"type": "llm.token", "run_id": "r", "token": "Hello"})
+            app._handle_event({**progress, "estimated_output_tokens": 30})
+            app._handle_event({"type": "llm.token", "run_id": "r", "token": " world"})
+            assert "out ≈30" in line.visual.plain and "ctx ≈23.00%" in line.visual.plain
+            assert app.query_one(LLMStreamBlock).content == "Hello world"
+            app._handle_event(dict(type="llm.usage", output_tokens=25, context_pct=0.2, **counts))
+            assert "≈" not in line.visual.plain
+            assert "in 200" in line.visual.plain and "out 25" in line.visual.plain
+            assert "cache 80" in line.visual.plain and "ctx 22.50%" in line.visual.plain
+
+            app._handle_event({"type": "step.started", "run_id": "r", "step": 2})
+            app._handle_event({**progress, "input_tokens": 300, "estimated_output_tokens": 2})
+            assert "out ≈27" in line.visual.plain and "ctx ≈40.20%" in line.visual.plain
+            app._handle_event({**counts, "type": "llm.usage", "input_tokens": 300,
+                               "output_tokens": 3, "context_pct": 0.4})
+            app._handle_event({"type": "run.finished", "run_id": "r", "status": "success"})
+            await pilot.pause()
+            assert "in 600" in line.visual.plain and "out 28" in line.visual.plain
+            assert "cache 160" in line.visual.plain and "ctx 40.30%" in line.visual.plain
+            assert list(app.query(".usage")) == [line]
+            assert not app.query("#log-view .usage")
+            app._handle_event({"type": "run.started", "run_id": "next"})
+            assert not line.display
+
+
+# 功能：旧版流式回复改写、子任务和交错运行的用量互不干扰，压缩后清除旧窗口读数。
+# 设计：模拟没有进度事件的历史记录，混入另一个运行和子任务，核对唯一状态行变化。
+async def test_usage_without_progress_and_interleaved_runs() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test():
+            line = app.query_one("#usage")
+            token = dict(type="llm.token", run_id="r", token="abcdefgh")
+            app._handle_event(token)
+            assert "out ≈2" in line.visual.plain
+            app._handle_event({**token, "replace": True, "token": "好"})
+            assert "out ≈1" in line.visual.plain
+            usage = dict(type="llm.usage", run_id="r", input_tokens=200, output_tokens=4,
+                         context_pct=0.1)
+            app._handle_event(usage)
+            assert "out 4" in line.visual.plain and "ctx 10.00%" in line.visual.plain
+            settled = line.visual.plain
+            app._handle_event({"type": "subagent.started", "run_id": "child"})
+            app._handle_event({**token, "run_id": "child"})
+            app._handle_event({**usage, "type": "llm.progress", "run_id": "child",
+                               "estimated_output_tokens": 100, "context_window": 1000})
+            app._handle_event({**usage, "run_id": "child", "output_tokens": 100})
+            assert line.visual.plain == settled
+            app._handle_event({**usage, "run_id": "other", "output_tokens": 99})
+            assert "out 99" in line.visual.plain
+            app._handle_event(usage)
+            assert "out 8" in line.visual.plain
+            app._handle_event({"type": "context.compacted", "run_id": "r"})
+            assert not line.display
+            app._handle_event(token)
+            assert "ctx" not in line.visual.plain and "out ≈10" in line.visual.plain
+
+
+# 功能：小终端中，首次显示用量和正文增高时跟随末行，手动上翻后不抢回滚动位置。
+# 设计：等待 scroll_end 所在的刷新回调执行，再检查密集分片和异步汇报到达后的滚动位置。
+async def test_usage_and_stream_keep_latest_line_visible() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test(size=(80, 13)):
+            log = app.query_one("#log-view")
+            app._handle_event({"type": "step.started", "run_id": "r", "step": 1})
+            await log.wait_for_refresh()
+            assert log.is_vertical_scroll_end
+            app._handle_event({"type": "llm.progress", "run_id": "r", "input_tokens": 100,
+                               "estimated_output_tokens": 1, "context_window": 1000})
+            await log.wait_for_refresh()
+            assert log.is_vertical_scroll_end
+            token = {"type": "llm.token", "run_id": "r", "token": "new line\n" * 10}
+            app._handle_event(token)
+            await log.wait_for_refresh()
+            assert log.is_vertical_scroll_end
+            for _ in range(10):
+                app._handle_event(token)
+            await log.wait_for_refresh()
+            assert log.is_vertical_scroll_end
+            log.scroll_home(animate=False)
+            await log.wait_for_refresh()
+            app._handle_event(token)
+            await log.wait_for_refresh()
+            assert log.scroll_y == 0
+            app._handle_event({"type": "run.progress", "run_id": "r", "message": "正在检查文件。"})
+            await log.wait_for_refresh()
+            assert log.scroll_y == 0

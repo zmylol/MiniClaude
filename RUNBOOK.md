@@ -20,7 +20,16 @@ uv run mini-core
 
 连续两轮出现相同失败、两种失败交替重复两遍，或连续三轮读取相同内容时，
 系统会提醒模型调整做法或说明阻塞原因。提醒不额外占用步数，也不会强制停止任务。
-等待和任务状态查询不参与判断。TUI 和自动压缩使用的上下文占用率计入普通输入、缓存读取和缓存写入。
+等待和任务状态查询不参与判断。
+
+### 查看任务进度和用量
+
+主任务长时间没有输出正文时，`mini-core` 会额外请求模型生成一句进度说明，显示在 `mini-tui` 中。
+等待审批时暂停汇报。汇报请求可能产生额外费用，其用量不计入输入框上方的主任务统计。
+
+`in` 和 `out` 分别累计主任务的输入和输出 token。`≈` 表示流式估算，单次请求结束后会用实际用量替换。
+`ctx` 显示最近一次请求占用的上下文比例，计入普通输入、缓存读取、缓存写入和输出。
+自动压缩只依据含缓存的输入占比触发，所以 `ctx` 达到阈值时可能还不会压缩。
 
 ### 使用 Playwright 操作网页
 
@@ -110,15 +119,15 @@ cp .env.example .env
 
 ### 系统环境变量
 
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `MINI_CONFIG` | `~/.mini/config.toml` | 覆盖配置文件路径 |
-| `MINI_MAX_STEPS` | `20` | 每次任务的模型决策轮数上限，含最终回答 |
-| `MINI_HOST` | `127.0.0.1` | TCP 监听地址 |
-| `MINI_PORT` | `7437` | TCP 监听端口 |
-| `MINI_LOG_LEVEL` | `INFO` | 日志级别（DEBUG / INFO / WARNING / ERROR） |
-| `MINI_LOG_FILE` | `~/.mini/logs/core.log` | 日志文件路径（留空则仅输出 stderr） |
-| `MINI_LOG_FORMAT` | `text` | 日志格式（`text` 或 `json`） |
+| 变量                | 默认值                    | 说明                                       |
+| ------------------- | ------------------------- | ------------------------------------------ |
+| `MINI_CONFIG`     | `~/.mini/config.toml`   | 覆盖配置文件路径                           |
+| `MINI_MAX_STEPS`  | `20`                    | 每次任务的模型决策轮数上限，含最终回答     |
+| `MINI_HOST`       | `127.0.0.1`             | TCP 监听地址                               |
+| `MINI_PORT`       | `7437`                  | TCP 监听端口                               |
+| `MINI_LOG_LEVEL`  | `INFO`                  | 日志级别（DEBUG / INFO / WARNING / ERROR） |
+| `MINI_LOG_FILE`   | `~/.mini/logs/core.log` | 日志文件路径（留空则仅输出 stderr）        |
+| `MINI_LOG_FORMAT` | `text`                  | 日志格式（`text` 或 `json`）           |
 
 ---
 
@@ -146,9 +155,9 @@ tail -f ~/.mini/logs/core.log
 
 ## 常见错误
 
-| 报错 | 原因 | 处理 |
-|------|------|------|
-| `core already running at 127.0.0.1:7437` | 已有守护进程在运行 | `kill $(pgrep -f mini-core)` |
-| `core not running` | 未启动守护进程 | `uv run mini-core` |
-| `Address already in use` | 端口被其他进程占用 | `MINI_PORT=8000 uv run mini-core` |
-| `Config error: MINI_PORT must be an integer` | `.env` 或环境变量中端口值非整数 | 检查 `MINI_PORT` 的值 |
+| 报错                                           | 原因                              | 处理                                |
+| ---------------------------------------------- | --------------------------------- | ----------------------------------- |
+| `core already running at 127.0.0.1:7437`     | 已有守护进程在运行                | `kill $(pgrep -f mini-core)`      |
+| `core not running`                           | 未启动守护进程                    | `uv run mini-core`                |
+| `Address already in use`                     | 端口被其他进程占用                | `MINI_PORT=8000 uv run mini-core` |
+| `Config error: MINI_PORT must be an integer` | `.env` 或环境变量中端口值非整数 | 检查 `MINI_PORT` 的值             |

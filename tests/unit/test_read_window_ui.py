@@ -41,6 +41,10 @@ async def test_read_window_approval_and_result(monkeypatch):
         output = f"Captured TextEdit window {title!r}."
         app._handle_event({"type": "tool.call_finished", "output": output, **event})
         block = app.query_one(ToolCallBlock)
-        assert "[Draft][/red]" in block.query_one(".summary", Static).visual.plain
-        block.on_click()
-        assert output in block.query_one(".detail", Static).visual.plain
+        summary = block.query_one(".summary", Static)
+        detail = block.query_one(".detail", Static)
+        assert summary.visual.plain == "▸ done  read_window"
+        assert not detail.display
+        await pilot.click(summary)
+        assert detail.display and title in detail.visual.plain
+        assert output in detail.visual.plain
