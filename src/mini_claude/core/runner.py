@@ -20,6 +20,7 @@ from mini_claude.core.loop import AgentLoop
 from mini_claude.core.mcp.server import McpServerManager
 from mini_claude.core.memory.loader import load_context_file
 from mini_claude.core.permissions.manager import PermissionManager
+from mini_claude.core.progress import ProgressReporter
 from mini_claude.core.runs import RUNS_DIR, new_run_id
 from mini_claude.core.session.model import Session
 from mini_claude.core.session.store import SessionStore
@@ -223,14 +224,22 @@ class AgentRunner:
                     else run_path
                 )
                 compactor = Compactor(bus, session_dir, session_id_str)
+                # 仅订阅本次主循环，子任务和其他会话的输出不改变汇报计时。
+                progress = ProgressReporter(context, provider, bus)
+                loop_bus = EventBus()
+                loop_bus.subscribe(progress.observe)
+                loop_bus.subscribe(bus.publish)
                 loop = AgentLoop(
-                    provider, registry, bus,
+                    provider, registry, loop_bus,
                     permission_manager=self._permission_manager,
                     compactor=compactor,
                     compact_threshold=self._config.compaction.auto_threshold,
                     session_id=session_id_str,
                 )
-                await loop.run(context)
+                try:
+                    await loop.run(context)
+                finally:
+                    await progress.close()
             except asyncio.CancelledError:
                 cancelled = True
                 if not context.is_done():

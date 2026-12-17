@@ -14,6 +14,7 @@ from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.base import STEP_BUDGET_HEADER
 from mini_claude.core.llm.provider import AnthropicProvider
 from mini_claude.core.llm.types import LlmResponse
+from mini_claude.core.trace.provider import TracingProvider
 
 # --- helpers -----------------------------------------------------------------
 
@@ -110,6 +111,16 @@ async def _chat(
 
 
 # --- tests -------------------------------------------------------------------
+
+
+# 功能：异步汇报的输出上限经追踪层传到 SDK，主请求仍沿用默认上限。
+# 设计：复用同一个 provider 依次发起两种请求，核对 SDK 实收参数，防止预算串到下一次调用。
+async def test_progress_token_limit_is_per_request() -> None:
+    provider, client = _make_provider()
+    traced = TracingProvider(provider, MagicMock())
+    await traced.chat([], [], EventBus(), "progress", max_tokens=256)
+    await traced.chat([], [], EventBus(), "main")
+    assert [call.kwargs["max_tokens"] for call in client.messages.stream.call_args_list] == [256, 8192]
 
 
 # 功能：每轮步数变化不影响静态提示词的缓存，最后一轮不发送工具定义

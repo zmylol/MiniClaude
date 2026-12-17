@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,12 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import BaseModel
 
+from mini_claude.core.bus.events import (
+    LlmTokenEvent,
+    PermissionGrantedEvent,
+    PermissionRequestedEvent,
+    RunProgressEvent,
+)
 from mini_claude.core.config import MiniConfig
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
@@ -276,6 +283,150 @@ async def test_session_history_and_notes_injected(tmp_path: Path) -> None:
     assert "Python 3.12" in provider.system
     assert (store.runs_dir("sess-1") / "run-new" / "events.jsonl").exists()
     assert not (tmp_path / "runs" / "run-new").exists()
+
+
+# 功能：连续三轮沉默后，后台汇报与第四次主请求并行，只有主模型的自发文字进入历史。
+# 设计：两次请求通过事件互相等待，串行实现会超时；同时检查汇报输入范围、独立事件流和落盘内容。
+async def test_async_progress_isolated_from_main_request(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    session = Session(id="chat", mode="chat", status="active", title="", created_at="t", updated_at="t")
+    store.append_message(session.id, "user", "查看任务")
+    main_started = asyncio.Event()
+    reported = asyncio.Event()
+    events: list[BaseModel] = []
+    update = "已查询任务列表，正在核对进度。"
+    spontaneous = "还有一项待核实。"
+
+    # 只有面向用户的完整汇报才能释放主请求。
+    async def receive(event: BaseModel) -> None:
+        events.append(event)
+        if isinstance(event, RunProgressEvent):
+            reported.set()
+
+    # 第四步与后台生成互相等待，主请求还会主动输出正文和工具调用。
+    async def reply(*, bus: EventBus, step: int, run_id: str, **_: Any) -> LlmResponse:
+        if run_id != "r":
+            await main_started.wait()
+            await bus.publish(LlmTokenEvent(run_id=run_id, token="草稿", ts="t"))
+            return LlmResponse(stop_reason="end_turn", text=update)
+        if step == 5:
+            return LlmResponse(stop_reason="end_turn", text="全部完成")
+        if step == 4:
+            main_started.set()
+            await reported.wait()
+            await bus.publish(LlmTokenEvent(run_id=run_id, token=spontaneous, ts="t"))
+        return LlmResponse(
+            stop_reason="tool_use", text=spontaneous if step == 4 else "",
+            tool_calls=[ToolCallBlock(str(step), "task_list", {"private": "secret"})],
+            thinking_blocks=[{"type": "thinking", "thinking": "private-thought", "signature": "sig"}],
+        )
+
+    provider = AsyncMock()
+    provider.chat.side_effect = reply
+    runner = AgentRunner(_config(max_steps=6), provider=provider, extra_handlers=[receive])
+    async with asyncio.timeout(2):
+        result = await runner.run_and_capture("查看任务", run_id="r", session=session, store=store)
+    assert result.result == "全部完成"
+    assert [e.message for e in events if isinstance(e, RunProgressEvent)] == [update]
+    assert [e.token for e in events if isinstance(e, LlmTokenEvent)] == [spontaneous]
+    requests = [call.kwargs for call in provider.chat.await_args_list]
+    side, = [r for r in requests if r["run_id"] != "r"]
+    assert not side["tool_schemas"] and side["max_tokens"] == 256
+    assert "查看任务" in str(side["messages"]) and "task_list" in str(side["messages"])
+    assert "secret" not in str(side) and "private-thought" not in str(side)
+    for request in requests:
+        if request["run_id"] == "r":
+            assert "## Progress update" not in request["system"]
+            assert update not in str(request["messages"])
+    history = str(SessionStore(tmp_path).read_messages(session.id))
+    assert update not in history and spontaneous in history and "全部完成" in history
+    assert update in (store.runs_dir(session.id) / "r" / "events.jsonl").read_text()
+
+
+@pytest.mark.parametrize("finish", ["text", "end", "error", "cancel", "slow_cleanup"])
+# 功能：主模型沉默时即使一次请求还没结束也能触发汇报，主模型开口或任务退出时取消迟到的汇报。
+# 设计：缩短独立定时器，用事件确定并发顺序，分别验证失败隔离、流式抢先、正常完成和取消。
+async def test_progress_during_long_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finish: str,
+) -> None:
+    monkeypatch.setattr("mini_claude.core.progress._REPORT_SECONDS", 0.01)
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    finished = asyncio.Event()
+
+    # 令独立请求卡在主模型之外，验证主流程无需等待汇报完成。
+    async def reply(*, run_id: str, bus: EventBus, **_: Any) -> LlmResponse:
+        if run_id != "r":
+            started.set()
+            try:
+                if finish == "error":
+                    raise RuntimeError("unavailable")
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if finish != "slow_cleanup":
+                    raise
+                await finished.wait()
+                return LlmResponse(stop_reason="end_turn", text="过时的汇报")
+            finally:
+                stopped.set()
+        await started.wait()
+        if finish == "text":
+            await bus.publish(LlmTokenEvent(run_id=run_id, token="回答", ts="t"))
+            await stopped.wait()
+        elif finish == "cancel":
+            raise asyncio.CancelledError()
+        return LlmResponse(stop_reason="end_turn", text="回答")
+
+    provider = AsyncMock()
+    provider.chat.side_effect = reply
+    runner = AgentRunner(_config(), provider=provider, runs_dir=tmp_path)
+    async with asyncio.timeout(2):
+        if finish == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await runner.run("检查", run_id="r")
+        else:
+            result = await runner.run_and_capture("检查", run_id="r")
+            assert result.status == "success" and result.result == "回答"
+        finished.set()
+        await stopped.wait()
+    assert stopped.is_set() and provider.chat.await_count == 2
+    assert "run.progress" not in (tmp_path / "r" / "events.jsonl").read_text()
+
+
+# 功能：审批期间不汇报，获批之后同一长任务可以多次触发定时汇报。
+# 设计：模拟工具审批事件并让主流程等待两次独立汇报，验证定时器的暂停、恢复和重置。
+async def test_progress_resumes_after_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mini_claude.core.progress._REPORT_SECONDS", 0.01)
+    updates: asyncio.Queue[str] = asyncio.Queue()
+
+    # 只收集对外发布的汇报。
+    async def receive(event: BaseModel) -> None:
+        if isinstance(event, RunProgressEvent):
+            updates.put_nowait(event.message)
+
+    # 在同一次主请求内模拟等待审批和后续长操作。
+    async def reply(*, run_id: str, bus: EventBus, **_: Any) -> LlmResponse:
+        if run_id != "r":
+            return LlmResponse(stop_reason="end_turn", text="正在处理")
+        await bus.publish(PermissionRequestedEvent(
+            run_id=run_id, tool_use_id="t", tool_name="bash", params={},
+            param_preview="", session_id="s", ts="t",
+        ))
+        await asyncio.sleep(0.03)
+        assert updates.empty()
+        await bus.publish(PermissionGrantedEvent(
+            run_id=run_id, tool_use_id="t", decision="allow_once", ts="t",
+        ))
+        await updates.get()
+        await updates.get()
+        return LlmResponse(stop_reason="end_turn", text="完成")
+
+    provider = AsyncMock()
+    provider.chat.side_effect = reply
+    runner = AgentRunner(_config(), provider=provider, runs_dir=tmp_path, extra_handlers=[receive])
+    async with asyncio.timeout(1):
+        result = await runner.run_and_capture("检查", run_id="r")
+    assert result.status == "success" and provider.chat.await_count == 3
 
 
 # 功能：验证 session run 中注册了 note_save，工具调用会写入 notes.md

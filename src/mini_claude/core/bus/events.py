@@ -18,6 +18,13 @@ class RunStartedEvent(BaseModel):
     ts: str  # ISO 8601
 
 
+class RunProgressEvent(BaseModel):
+    type: Literal["run.progress"] = "run.progress"
+    run_id: str
+    message: str
+    ts: str
+
+
 class RunFinishedEvent(BaseModel):
     type: Literal["run.finished"] = "run.finished"
     run_id: str
@@ -210,6 +217,7 @@ class SkillInvokedEvent(BaseModel):
 Event = Annotated[
     CoreStartedEvent
     | RunStartedEvent
+    | RunProgressEvent
     | RunFinishedEvent
     | StepStartedEvent
     | StepFinishedEvent

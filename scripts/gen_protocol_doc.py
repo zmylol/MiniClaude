@@ -32,6 +32,7 @@ from mini_claude.core.bus.events import (
     LlmUsageEvent,
     LogLineEvent,
     RunFinishedEvent,
+    RunProgressEvent,
     RunStartedEvent,
     SessionClosedEvent,
     SessionCreatedEvent,
@@ -198,6 +199,9 @@ def generate() -> str:
         "Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscribed clients.\n\n",
         _model_section("RunStartedEvent", RunStartedEvent,
             {"type": "run.started", "run_id": run_id, "goal": "总结 README.md", "ts": ts}),
+        "\n",
+        _model_section("RunProgressEvent", RunProgressEvent,
+            {"type": "run.progress", "run_id": run_id, "message": "已读取项目文档。", "ts": ts}),
         "\n",
         _model_section("RunFinishedEvent", RunFinishedEvent, {
             "type": "run.finished", "run_id": run_id,

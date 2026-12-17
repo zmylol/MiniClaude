@@ -59,6 +59,7 @@ class AnthropicProvider:
         *,
         step: int = 0,
         system: str | None = None,
+        max_tokens: int | None = None,
     ) -> LlmResponse:
         await bus.publish(
             LlmModelSelectedEvent(run_id=run_id, model=self._model, strategy="static", ts=_now())
@@ -84,7 +85,7 @@ class AnthropicProvider:
 
         kwargs: dict[str, object] = {
             "model": self._model,
-            "max_tokens": 8192,
+            "max_tokens": 8192 if max_tokens is None else max_tokens,
             "system": system_blocks,
             "messages": messages,
         }

@@ -724,6 +724,58 @@ Events written to `runs/<run_id>/events.jsonl` and forwarded over IPC to subscri
 }
 ```
 
+### RunProgressEvent
+
+| Field | Type | Required |
+|---|---|---|
+| `type` | `string` | no |
+| `run_id` | `string` | yes |
+| `message` | `string` | yes |
+| `ts` | `string` | yes |
+
+```json
+{
+  "properties": {
+    "type": {
+      "const": "run.progress",
+      "default": "run.progress",
+      "title": "Type",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "message": {
+      "title": "Message",
+      "type": "string"
+    },
+    "ts": {
+      "title": "Ts",
+      "type": "string"
+    }
+  },
+  "required": [
+    "run_id",
+    "message",
+    "ts"
+  ],
+  "title": "RunProgressEvent",
+  "type": "object"
+}
+```
+
+**Example:**
+
+```json
+{
+  "type": "run.progress",
+  "run_id": "20260516-100000-abc123",
+  "message": "\u5df2\u8bfb\u53d6\u9879\u76ee\u6587\u6863\u3002",
+  "ts": "2026-05-16T10:00:00.001Z"
+}
+```
+
 ### RunFinishedEvent
 
 | Field | Type | Required |

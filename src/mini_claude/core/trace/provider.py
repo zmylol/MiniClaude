@@ -40,6 +40,7 @@ class TracingProvider:
         *,
         step: int = 0,
         system: str | None = None,
+        max_tokens: int | None = None,
     ) -> LlmResponse:
         call_data: dict[str, Any]
         if self._include_payload:
@@ -67,8 +68,9 @@ class TracingProvider:
         )
 
         t0 = time.monotonic()
+        limits: dict[str, Any] = {} if max_tokens is None else {"max_tokens": max_tokens}
         result = await self._inner.chat(
-            messages, tool_schemas, bus, run_id, step=step, system=system
+            messages, tool_schemas, bus, run_id, step=step, system=system, **limits
         )
         latency_ms = int((time.monotonic() - t0) * 1000)
 
