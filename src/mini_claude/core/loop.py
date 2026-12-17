@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from mini_claude.core.bus.events import StepFinishedEvent, StepStartedEvent
 from mini_claude.core.context import ExecutionContext
 from mini_claude.core.events.bus import EventBus
-from mini_claude.core.llm.base import LLMProvider
+from mini_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, STEP_BUDGET_HEADER, LLMProvider
 from mini_claude.core.llm.messages import without_tool_images
 from mini_claude.core.tools.invocation import invoke_tool
 from mini_claude.core.tools.registry import ToolRegistry
@@ -19,6 +19,27 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+
+_INCOMPLETE = "[未完成]"
+
+
+# 在角色提示和记忆之后追加当前预算，最后一轮只允许基于已有证据回答。
+def _system_prompt(context: ExecutionContext) -> str:
+    remaining = context.max_steps - context.step + 1
+    budget = f"Step {context.step}/{context.max_steps}. {remaining} remaining including this step. "
+    if remaining == 1:
+        budget += (
+            "Final answer only. Use the evidence already collected. If the task is incomplete, "
+            f"start with {_INCOMPLETE} and state what is done and what remains."
+        )
+    elif remaining == 2:
+        budget += "Last chance to use tools. Only request essential evidence or actions."
+    elif remaining <= 5:
+        budget += "Avoid exploration. Focus on the core goal and reserve one step to answer."
+    else:
+        budget += "Reserve one step for the final answer."
+    return context.system_prompt(DEFAULT_SYSTEM_PROMPT) + STEP_BUDGET_HEADER + budget
+
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
@@ -49,6 +70,7 @@ class AgentLoop:
     async def run(self, context: ExecutionContext) -> None:
         while not context.is_done():
             context.step += 1
+            final_step = context.step >= context.max_steps
             await self._bus.publish(
                 StepStartedEvent(run_id=context.run_id, step=context.step, ts=_now())
             )
@@ -58,16 +80,11 @@ class AgentLoop:
             try:
                 response = await self._provider.chat(
                     messages=context.messages,
-                    tool_schemas=self._registry.tool_schemas(),
+                    tool_schemas=[] if final_step else self._registry.tool_schemas(),
                     bus=self._bus,
                     run_id=context.run_id,
                     step=context.step,
-                    system=context.system_prompt(
-                        "You are a helpful AI assistant. "
-                        "Use the available tools to complete the user's goal. "
-                        "When the goal is fully achieved, respond with a final answer "
-                        "and do not call any more tools."
-                    ),
+                    system=_system_prompt(context),
                 )
             except asyncio.CancelledError:
                 context.mark_failed("cancelled")
@@ -88,17 +105,24 @@ class AgentLoop:
             # [observe] append assistant content blocks to context
             # thinking blocks must come first and be preserved verbatim for extended thinking mode
             blocks: list[dict[str, object]] = list(response.thinking_blocks)
-            if response.text:
+            if response.text and response.text.strip():
                 blocks.append({"type": "text", "text": response.text})
             for tc in response.tool_calls:
                 blocks.append(
                     {"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.input}
                 )
-            context.add_assistant_message(blocks)
+            if blocks:
+                context.add_assistant_message(blocks)
 
             # [act] execute each requested tool; errors become tool results so loop continues
             received_images = False
-            if response.stop_reason == "tool_use":
+            if final_step and response.tool_calls:
+                # 即使模型忽略限制，也不执行操作，并为会话历史补齐工具结果。
+                for tc in response.tool_calls:
+                    context.add_tool_result(
+                        tc.id, "Step limit reached. Tool skipped.", is_error=True
+                    )
+            elif response.stop_reason == "tool_use":
                 for tc in response.tool_calls:
                     result = await invoke_tool(
                         self._registry, tc, self._bus, context.run_id,
@@ -121,12 +145,14 @@ class AgentLoop:
                         is_error=True,
                     )
 
-            # Termination check — end_turn wins over max_steps if both hit on same step
-            if response.stop_reason == "end_turn":
+            answered = response.stop_reason == "end_turn" and not response.tool_calls
+            if answered or final_step:
                 context.result = response.text or ""
-                context.mark_success()
-            elif context.step >= context.max_steps:
-                context.mark_failed("exceeded_max_steps")
+                text = context.result.strip()
+                if final_step and (not answered or not text or text.startswith(_INCOMPLETE)):
+                    context.mark_failed("exceeded_max_steps")
+                else:
+                    context.mark_success()
 
             # 工具结果追加完毕（messages 末尾为 user）后检查压缩，仅在 run 继续时触发
             # 此时压缩结果 [user_summary, assistant_ack] 对下一次 LLM 调用是合法输入

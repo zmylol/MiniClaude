@@ -25,6 +25,8 @@ class _MockProvider:
     ) -> None:
         self._responses = iter(responses)
         self._exc = exc
+        self.prompts: list[str] = []
+        self.schemas: list[list[dict[str, object]]] = []
 
     async def chat(
         self,
@@ -36,6 +38,8 @@ class _MockProvider:
         step: int = 0,
         system: str | None = None,
     ) -> LlmResponse:
+        self.prompts.append(system or "")
+        self.schemas.append(tool_schemas)
         if self._exc is not None:
             raise self._exc
         return next(self._responses)
@@ -118,6 +122,70 @@ async def test_max_steps_marks_failed() -> None:
     assert ctx.status == "failed"
     assert ctx.reason == "exceeded_max_steps"
     assert ctx.step == 2
+
+
+# 功能：每轮提示剩余预算，最后一轮只回答，仍可正常完成任务
+# 设计：模拟六轮执行，核对各阶段提示、可用工具和最终状态，确保预算不进入对话历史
+async def test_step_budget_and_final_answer() -> None:
+    provider = _MockProvider([
+        *(LlmResponse(stop_reason="tool_use", tool_calls=[_tc(uid=str(i))]) for i in range(5)),
+        LlmResponse(stop_reason="end_turn", text="done"),
+    ])
+    registry = ToolRegistry()
+    registry.register(_EchoTool())
+    loop, _ = _make_loop(provider, registry)
+    ctx = _ctx(max_steps=6)
+    await loop.run(ctx)
+    for i, prompt in enumerate(provider.prompts, 1):
+        assert f"Step {i}/6" in prompt
+        assert f"{7 - i} remaining including this step" in prompt
+    assert "Avoid exploration" not in provider.prompts[0]
+    assert "Avoid exploration" in provider.prompts[1]
+    assert "Last chance to use tools" in provider.prompts[-2]
+    assert "Final answer only" in provider.prompts[-1]
+    assert provider.schemas == [registry.tool_schemas()] * 5 + [[]]
+    assert (ctx.step, ctx.status, ctx.result) == (6, "success", "done")
+    assert "Step 6/6" not in str(ctx.messages)
+
+
+# 功能：单步任务禁止执行工具，即使模型无视限制也不能产生副作用
+# 设计：强制模型返回工具请求，核对没有工具事件且会话中保留配对的错误结果
+async def test_last_step_rejects_unsolicited_tool() -> None:
+    provider = _MockProvider([LlmResponse(stop_reason="tool_use", tool_calls=[_tc()])])
+    registry = ToolRegistry()
+    registry.register(_EchoTool())
+    loop, bus = _make_loop(provider, registry)
+    events = await _events(bus)
+    ctx = _ctx(max_steps=1)
+    await loop.run(ctx)
+    assert not any(getattr(e, "type").startswith("tool.") for e in events)
+    assert ctx.messages[-1]["content"][0]["tool_use_id"] == "t1"
+    assert ctx.messages[-1]["content"][0]["is_error"]
+    assert ctx.reason == "exceeded_max_steps"
+
+
+# 功能：自定义角色仍能感知预算，收尾时明确未完成的任务保留结果并报告失败
+# 设计：用单步预算覆盖角色提示，检查最终结果和失败原因
+async def test_incomplete_final_answer_with_override() -> None:
+    partial = "[未完成] 已找到页面，还没有检查结果。"
+    provider = _MockProvider([LlmResponse(stop_reason="end_turn", text=partial)])
+    loop, _ = _make_loop(provider)
+    ctx = _ctx(max_steps=1)
+    ctx.system_prompt_override = "Custom role"
+    await loop.run(ctx)
+    assert provider.prompts[0].startswith("Custom role")
+    assert "Step 1/1" in provider.prompts[0] and "[未完成]" in provider.prompts[0]
+    assert (ctx.status, ctx.reason, ctx.result) == ("failed", "exceeded_max_steps", partial)
+
+
+@pytest.mark.parametrize(("reason", "text"), [("end_turn", " "), ("max_tokens", "partial")])
+# 功能：最后一轮空回答或被截断时保留现有文字，避免误报成功
+# 设计：分别模拟空结束与输出超限，核对失败原因和可见结果
+async def test_unfinished_final_step(reason: str, text: str) -> None:
+    loop, _ = _make_loop(_MockProvider([LlmResponse(stop_reason=reason, text=text)]))
+    ctx = _ctx(max_steps=1)
+    await loop.run(ctx)
+    assert (ctx.reason, ctx.result) == ("exceeded_max_steps", text)
 
 
 # 功能：验证"调工具 → end_turn"的两步路径最终标记为 success
