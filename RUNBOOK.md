@@ -71,7 +71,7 @@ MiniClaude 会把截图发给模型，会话和日志只保存截图摘要、窗
 
 ```bash
 uv run mini ping
-# → pong server=0.0.1 uptime=12ms latency=2ms
+# → pong server=<守护进程版本> uptime=12ms latency=2ms
 ```
 
 ### 停止守护进程

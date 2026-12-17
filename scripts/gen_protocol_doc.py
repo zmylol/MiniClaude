@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+from mini_claude import __version__
 from mini_claude.core.bus.commands import (
     AgentRunCommand,
     AgentRunResult,
@@ -81,13 +82,13 @@ def generate() -> str:
         "jsonrpc": "2.0",
         "id": "u-1",
         "method": "core.ping",
-        "params": {"client": "cli/0.0.1"},
+        "params": {"client": f"cli/{__version__}"},
     }
     pong_resp_example = {
         "jsonrpc": "2.0",
         "id": "u-1",
         "result": {
-            "server_version": "0.2.0",
+            "server_version": __version__,
             "uptime_ms": 12,
             "received_at": ts,
         },
