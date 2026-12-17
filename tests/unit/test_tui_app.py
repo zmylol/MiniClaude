@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, patch
+
 from rich.markdown import Markdown
 from textual.widget import Widget
 
 from mini_claude.tui.app import (
-    MiniTuiApp,
     LLMStreamBlock,
+    MiniTuiApp,
     ToolCallBlock,
     _param_summary,
     _preview,
@@ -210,6 +212,30 @@ async def test_input_submit_appends_user_turn_and_disables_prompt() -> None:
     assert area.text == ""
     assert "agent is working" in area.border_title.lower()
     assert str(appended[0].content) == "> hello"
+
+
+# 功能：其他会话结束或等待输入时，当前聊天的输入框和忙碌状态保持不变。
+# 设计：挂载真实 TUI，交错投递本会话、一次性任务和另一聊天的状态事件。
+async def test_only_current_session_controls_prompt() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    app._session_id = "chat"
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test():
+            prompt = app._prompt()
+            assert prompt is not None
+            app._handle_event({"type": "session.waiting_for_input", "session_id": "chat"})
+            assert not prompt.disabled
+            app._handle_event({"type": "session.closed", "session_id": "one-shot"})
+            assert not prompt.disabled
+
+            app._busy = True
+            prompt.disabled = True
+            app._handle_event({"type": "session.waiting_for_input", "session_id": "other"})
+            assert app._busy and prompt.disabled
+            app._handle_event({"type": "session.waiting_for_input", "session_id": "chat"})
+            assert not app._busy and not prompt.disabled
+            app._handle_event({"type": "session.closed", "session_id": "chat"})
+            assert prompt.disabled and prompt.border_title == "session closed"
 
 
 # 功能：验证未知事件类型不抛异常也不追加任何 widget

@@ -845,6 +845,9 @@ class MiniTuiApp(App[None]):
     # 实际的事件路由逻辑
     def _handle_event_inner(self, event: dict[str, Any]) -> None:
         t = event.get("type", "")
+        # 全局订阅也会收到 mini run 等其他会话的状态，只有本会话能改变聊天输入状态。
+        if t.startswith("session.") and event.get("session_id") != self._session_id:
+            return
         run_id = event.get("run_id", "")
 
         if t == "llm.token":
