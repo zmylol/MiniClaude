@@ -145,6 +145,7 @@ async def test_step_budget_and_final_answer() -> None:
     assert "Last chance to use tools" in provider.prompts[-2]
     assert "Final answer only" in provider.prompts[-1]
     assert "read_window" in provider.prompts[0] and "playwright__" in provider.prompts[0]
+    assert "cwd" in provider.prompts[0] and "greetings" in provider.prompts[0]
     assert provider.schemas == [registry.tool_schemas()] * 5 + [[]]
     assert (ctx.step, ctx.status, ctx.result) == (6, "success", "done")
     assert "Step 6/6" not in str(ctx.messages)
@@ -157,6 +158,22 @@ async def test_step_budget_and_final_answer() -> None:
     ("read_file", "aa", ["denied", "missing"], True, []),
     ("read_file", "aaa", ["data"] * 3, False, [4]),
     ("read_file", "aaa", ["data", "data", "new"], False, []),
+    ("bash", ["ls"] * 3, ["private_result"] * 3, False, [4]),
+    ("bash", ["ls"] * 3, ["a", "a", "b"], False, []),
+    ("bash", ["ls"] * 3, ["[no output]"] * 3, False, []),
+    ("bash", ["ls"] * 3, ["  "] * 3, False, []),
+    ("bash", ["tail log >> out"] * 3, ["ok"] * 3, False, []),
+    ("bash", ["python3 script.py"] * 3, ["done"] * 3, False, []),
+    ("playwright__browser_navigate", "abc", [
+        f'- heading "No results found" [ref=e{i}]' for i in range(3)
+    ], False, [4]),
+    ("playwright__browser_navigate", "abc", [
+        '- heading "未找到相关结果"', '- heading "商品"', '- heading "未找到相关结果"',
+    ], False, []),
+    ("playwright__browser_snapshot", "a", [
+        "- Page Title: Verify you are human\nprivate_result",
+    ], False, [2]),
+    ("playwright__browser_navigate", "a", ["- link \"Verify you are human\""], False, []),
     ("playwright__browser_snapshot", "aaa", [f"### Snapshot r{i}\npage" for i in range(3)], False, [4]),
     ("playwright__browser_wait_for", "aaa", ["timeout"] * 3, True, []),
     ("agent_result", "aaa", ["still running"] * 3, False, []),
@@ -165,9 +182,10 @@ async def test_step_budget_and_final_answer() -> None:
 # 功能：识别连续失败、交替失败和重复读取，忽略进展、等待及轮询
 # 设计：逐轮改变参数、结果或工具，核对提醒轮次，并确保反馈不进入消息历史
 async def test_execution_feedback(
-    name: str, args: str, outputs: list[str], failed: bool, warn_at: list[int],
+    name: str, args: str | list[str], outputs: list[str], failed: bool, warn_at: list[int],
 ) -> None:
-    calls = [_tc(name, {"msg": arg}, str(i)) for i, arg in enumerate(args)]
+    key = "command" if name == "bash" else "msg"
+    calls = [_tc(name, {key: arg}, str(i)) for i, arg in enumerate(args)]
     provider = _MockProvider([
         *(LlmResponse(stop_reason="tool_use", tool_calls=[call]) for call in calls),
         LlmResponse(stop_reason="end_turn", text="done"),
@@ -184,6 +202,7 @@ async def test_execution_feedback(
     ctx = _ctx(max_steps=100)
     await loop.run(ctx)
     assert [i for i, prompt in enumerate(provider.prompts, 1) if "## Execution feedback" in prompt] == warn_at
+    assert all("private_result" not in prompt for prompt in provider.prompts)
     assert "## Execution feedback" not in str(ctx.messages)
     assert ctx.status == "success" and ctx.step == len(calls) + 1
 

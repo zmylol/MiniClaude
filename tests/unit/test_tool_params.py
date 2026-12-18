@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
-from mini_claude.core.tools.builtin.bash import BashParams
+from mini_claude.core.tools.builtin.bash import BashParams, BashTool
 from mini_claude.core.tools.builtin.list_dir import ListDirParams
 from mini_claude.core.tools.builtin.note_save import NoteSaveParams
 from mini_claude.core.tools.builtin.read_file import ReadFileParams
@@ -16,6 +18,21 @@ def test_bash_params_valid() -> None:
     p = BashParams.model_validate({"command": "echo hi"})
     assert p.command == "echo hi"
     assert p.timeout == 60
+    assert "cwd" in BashTool.input_schema["properties"]
+
+
+# 功能：工作目录越界或无效时，在审批和执行前返回参数错误。
+# 设计：同时覆盖父路径、绝对路径、符号链接、循环、缺失路径、普通文件与非法字符。
+def test_bash_invalid_cwd_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    (root / "escape").symlink_to(tmp_path)
+    (root / "loop").symlink_to("loop")
+    (root / "file").touch()
+    for cwd in ("..", str(tmp_path), "escape", "loop", "missing", "file", "bad\0path"):
+        with pytest.raises(ValidationError, match="cwd"):
+            BashParams.model_validate({"command": "pwd", "cwd": cwd})
 
 
 # 功能：验证 BashParams timeout 上限被 pydantic le=120 约束

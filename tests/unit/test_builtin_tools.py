@@ -25,7 +25,21 @@ async def test_bash_success_stdout() -> None:
 async def test_bash_nonzero_exit_is_error() -> None:
     result = await BashTool().invoke({"command": "exit 2"})
     assert result.is_error
+    assert result.error_type == "command_failed"
     assert "[exit 2]" in result.content
+
+
+# 功能：支持工作区内的相对和绝对 cwd，且不改变主进程目录。
+# 设计：在带空格的目录中运行 pwd，核对解析后的实际工作目录。
+@pytest.mark.parametrize("absolute", [False, True])
+async def test_bash_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absolute: bool) -> None:
+    monkeypatch.chdir(tmp_path)
+    child = tmp_path / "sub dir"
+    child.mkdir()
+    result = await BashTool().invoke({"command": "pwd", "cwd": str(child) if absolute else child.name})
+    assert not result.is_error
+    assert Path(result.content.strip()).resolve() == child.resolve()
+    assert Path.cwd() == tmp_path.resolve()
 
 
 # 功能：验证命令超时后 is_error=True，error_type 为 "timeout"

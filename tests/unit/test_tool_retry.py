@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 import mini_claude.core.tools.invocation as inv_mod
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.types import ToolCallBlock
 from mini_claude.core.tools.base import BaseTool, ToolResult
+from mini_claude.core.tools.builtin.bash import BashTool
 from mini_claude.core.tools.errors import RateLimitedError
 from mini_claude.core.tools.invocation import invoke_tool
 from mini_claude.core.tools.registry import ToolRegistry
@@ -29,19 +32,21 @@ class _FailNTimes(BaseTool):
         return ToolResult(content="ok")
 
 
-class _RateLimitedNTimes(BaseTool):
-    """Raises RateLimitedError for the first n calls, then succeeds."""
+class _RaiseNTimes(BaseTool):
     name = "rate_n"
     description = "Rate-limits n times then succeeds"
     input_schema: dict[str, object] = {"type": "object", "properties": {}, "required": []}
 
-    def __init__(self, n: int) -> None:
+    # 指定前几次失败及工具抛出的异常。
+    def __init__(self, n: int, error: Exception) -> None:
         self._remaining = n
+        self._error = error
 
+    # 模拟失败后的下一次调用成功。
     async def invoke(self, params: dict[str, object]) -> ToolResult:
         if self._remaining > 0:
             self._remaining -= 1
-            raise RateLimitedError("429 Too Many Requests")
+            raise self._error
         return ToolResult(content="ok")
 
 
@@ -81,47 +86,60 @@ async def _run(tool: BaseTool, *, monkeypatch: pytest.MonkeyPatch) -> tuple[Tool
 # --- tests -------------------------------------------------------------------
 
 
-# 功能：验证 runtime_error 在首次失败后自动重试，最多 2 次，第 2 次成功时返回 ok
-# 设计：_FailNTimes(1) 第一次返回 runtime_error，第二次成功；monkeypatch 消除 sleep 延迟
-async def test_runtime_error_retries_and_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    result, events = await _run(_FailNTimes(1), monkeypatch=monkeypatch)
-    assert not result.is_error
-    assert result.content == "ok"
+# 功能：工具错误字符串和未知异常均不能作为安全重试的依据。
+# 设计：模拟第二次调用会成功的工具，首个错误必须原样返回给主循环。
+@pytest.mark.parametrize("tool", [
+    _FailNTimes(1), _FailNTimes(1, error_type="rate_limited"), _RaiseNTimes(1, RuntimeError("boom")),
+])
+async def test_uncertain_operation_is_not_retried(tool: BaseTool, monkeypatch: pytest.MonkeyPatch) -> None:
+    result, events = await _run(tool, monkeypatch=monkeypatch)
+    assert result.is_error
     failed_events = [e for e in events if e.type == "tool.call_failed"]  # type: ignore[attr-defined]
     assert len(failed_events) == 1
     assert failed_events[0].attempt == 1  # type: ignore[attr-defined]
 
 
 # 功能：验证 rate_limited 异常触发重试，重试成功后返回正常结果
-# 设计：_RateLimitedNTimes(1) 抛 RateLimitedError 一次，第二次成功；检查 error_class 字段
+# 设计：抛 RateLimitedError 一次，第二次成功，检查 error_class 字段。
 async def test_rate_limited_retries_and_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
-    result, events = await _run(_RateLimitedNTimes(1), monkeypatch=monkeypatch)
+    result, events = await _run(_RaiseNTimes(1, RateLimitedError("429")), monkeypatch=monkeypatch)
     assert not result.is_error
     failed_events = [e for e in events if e.type == "tool.call_failed"]  # type: ignore[attr-defined]
     assert len(failed_events) == 1
     assert failed_events[0].error_class == "rate_limited"  # type: ignore[attr-defined]
 
 
-# 功能：验证 runtime_error 超过 2 次重试后最终返回失败，attempt 字段递增
-# 设计：_AlwaysFails 三次都失败；断言最终结果 is_error + 收到 3 个 failed 事件，attempt 为 1/2/3
-async def test_runtime_error_exhausts_retries(monkeypatch: pytest.MonkeyPatch) -> None:
-    result, events = await _run(_AlwaysFails("runtime_error"), monkeypatch=monkeypatch)
+# 功能：Bash 非零退出后不得重放可能已经生效的写入。
+# 设计：在临时目录中追加一行后退出，同时检查副作用次数和错误事件。
+async def test_failed_bash_runs_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(inv_mod, "_RETRY_BASE_S", 0.0)
+    registry = ToolRegistry()
+    registry.register(BashTool())
+    bus = EventBus()
+    events = []
+
+    # 记录工具的全部事件。
+    async def collect(e: object) -> None:
+        events.append(e)
+
+    bus.subscribe(collect)
+    call = ToolCallBlock(id="t1", name="bash", input={"command": "echo ran >> counter; exit 2"})
+    result = await invoke_tool(registry, call, bus, run_id="r")
+    assert (tmp_path / "counter").read_text() == "ran\n"
     assert result.is_error
-    assert result.error_type == "runtime_error"
-    failed_events = [e for e in events if e.type == "tool.call_failed"]  # type: ignore[attr-defined]
-    assert len(failed_events) == 3
-    attempts = [e.attempt for e in failed_events]  # type: ignore[attr-defined]
-    assert attempts == [1, 2, 3]
+    assert result.error_type == "command_failed"
+    assert [e.attempt for e in events if e.type == "tool.call_failed"] == [1]
 
 
 # 功能：验证 rate_limited 耗尽重试后最终返回失败，error_class 为 rate_limited
-# 设计：_RateLimitedNTimes(10) 始终抛异常，断言 3 个 failed 事件且 error_class 统一
+# 设计：始终抛出限流异常，断言 3 个 failed 事件且 error_class 统一。
 async def test_rate_limited_exhausts_retries(monkeypatch: pytest.MonkeyPatch) -> None:
-    result, events = await _run(_RateLimitedNTimes(10), monkeypatch=monkeypatch)
+    result, events = await _run(_RaiseNTimes(10, RateLimitedError("429")), monkeypatch=monkeypatch)
     assert result.is_error
     assert result.error_type == "rate_limited"
     failed_events = [e for e in events if e.type == "tool.call_failed"]  # type: ignore[attr-defined]
-    assert len(failed_events) == 3
+    assert [e.attempt for e in failed_events] == [1, 2, 3]
     assert all(e.error_class == "rate_limited" for e in failed_events)  # type: ignore[attr-defined]
 
 
@@ -168,12 +186,11 @@ async def test_timeout_no_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(failed_events) == 1
 
 
-# 功能：验证成功后的 tool.call_failed 事件中 error_class 字段存在且取值合法
-# 设计：_FailNTimes(2) 两次失败后成功，检查所有 failed 事件的 error_class 均在合法枚举内
-async def test_failed_event_has_valid_error_class(monkeypatch: pytest.MonkeyPatch) -> None:
-    valid_classes = {"runtime_error", "timeout", "schema_error", "permission_denied", "rate_limited"}
-    result, events = await _run(_FailNTimes(2), monkeypatch=monkeypatch)
+# 功能：显式标记可安全重试的临时错误支持恢复。
+# 设计：模拟两次读取失败后成功，检查失败事件与最终结果。
+async def test_safe_transient_error_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mini_claude.core.tools.errors import RetryableToolError
+
+    result, events = await _run(_RaiseNTimes(2, RetryableToolError("busy")), monkeypatch=monkeypatch)
     assert not result.is_error
-    for e in events:
-        if e.type == "tool.call_failed":  # type: ignore[attr-defined]
-            assert e.error_class in valid_classes  # type: ignore[attr-defined]
+    assert [e.attempt for e in events if e.type == "tool.call_failed"] == [1, 2]
