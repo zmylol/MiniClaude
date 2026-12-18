@@ -436,13 +436,14 @@ async def test_assistant_message_blocks_added_to_context() -> None:
 
 # 功能：浏览器调研连续转向脚本时，提醒复用浏览器和文件工具，不重复打断普通编程任务。
 # 设计：用假工具模拟导航后接三次不同脚本，只有第二次脚本之后的请求收到一次指引。
-@pytest.mark.parametrize("use_browser", [True, False])
-async def test_browser_script_feedback(use_browser: bool) -> None:
+@pytest.mark.parametrize("use_browser,batch", [(True, False), (False, False), (True, True)])
+async def test_browser_script_feedback(use_browser: bool, batch: bool) -> None:
     browser = "playwright__browser_navigate"
     calls = [_tc(browser, {"msg": "page"})] if use_browser else []
     calls.extend(_tc("bash", {"command": f"python3 private_{i}.py"}, str(i)) for i in range(3))
+    groups = [calls[:1], calls[1:]] if batch else [[call] for call in calls]
     provider = _MockProvider([
-        *(LlmResponse(stop_reason="tool_use", tool_calls=[call]) for call in calls),
+        *(LlmResponse(stop_reason="tool_use", tool_calls=group) for group in groups),
         LlmResponse(stop_reason="end_turn", text="done"),
     ])
     registry = ToolRegistry()
@@ -454,5 +455,5 @@ async def test_browser_script_feedback(use_browser: bool) -> None:
     loop, _ = _make_loop(provider, registry)
     await loop.run(_ctx(max_steps=10))
     reminders = [i for i, p in enumerate(provider.prompts, 1) if "## Execution feedback" in p]
-    assert reminders == ([4] if use_browser else [])
+    assert reminders == ([3 if batch else 4] if use_browser else [])
     assert all("private_" not in p for p in provider.prompts)

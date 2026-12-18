@@ -184,3 +184,18 @@ async def test_persistence_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr("mini_claude.core.permissions.manager.save_policy_file", fail)
     assert (await _check(mgr, "bash", {"command": "ls"}, "always_allow"))[0] == "allow_once"
     assert (await _check(mgr, "bash", {"command": "ls"}, session="b"))[0] == "deny_once"
+
+
+# 功能：最后一次审批刚刚回复时关闭会话，不能重新激活已撤销的授权。
+# 设计：在同一事件循环中先 respond 再 cancel，模拟等待方尚未从 Future 恢复。
+async def test_closing_session_wins_over_pending_grant() -> None:
+    mgr = PermissionManager()
+
+    # 让客户端在核心恢复执行前关闭会话。
+    async def close(event: dict[str, Any]) -> None:
+        mgr.respond("uid", "allow_session")
+        mgr.cancel_session("a")
+
+    result = await mgr.check_and_wait("uid", "bash", {"command": "ls"}, "a", close)
+    assert result == (False, "deny_once")
+    assert (await _check(mgr, "bash", {"command": "ls"}))[0] == "deny_once"
