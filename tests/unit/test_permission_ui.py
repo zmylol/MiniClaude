@@ -22,10 +22,14 @@ async def test_tui_scoped_approval(monkeypatch):
     monkeypatch.setattr(app, "_socket_loop", AsyncMock())
     app._client = AsyncMock()
     async with app.run_test(size=(40, 14)) as pilot:
-        app._handle_event(REQUEST)
+        app._handle_event(dict(REQUEST, session_id="other", params={
+            "command": "ls -la\x1b[2J", "cwd": "workspace/dir",
+        }))
         await pilot.pause()
         approval = app.query_one(PermissionBlock)
         details = approval.query_one(Static).render().plain
+        assert "其他会话  other" in details
+        assert "\x1b" not in details and "\\x1b[2J" in details
         assert all(value in details for value in ("[red]目录[/red]", "仅限当前目录", "workspace/dir", "ls -la"))
         options = app.query_one(PermissionSelect)
         assert approval.region.bottom == options.region.y

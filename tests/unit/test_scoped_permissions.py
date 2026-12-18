@@ -132,3 +132,55 @@ async def test_internal_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     profiles.mkdir(parents=True)
     (profiles / "planner.toml").write_text('[agent]\nallowed_tools = ["bash"]')
     assert (await _check(mgr, "spawn_agent", planner))[0] == "deny_once"
+
+
+# 功能：同一会话关闭后撤销临时权限，空会话不共享临时授权。
+# 设计：先复用授权再调用清理入口，验证同名会话也会重新发起审批。
+async def test_session_grant_lifetime() -> None:
+    mgr = PermissionManager()
+    read = {"command": "ls"}
+    await _check(mgr, "bash", read, "allow_session")
+    mgr.cancel_session("a")
+    assert (await _check(mgr, "bash", read))[0] == "deny_once"
+    assert "allow_session" not in (await _check(mgr, "bash", read, session=""))[1]["choices"]
+
+
+# 功能：同一工具 ID 的并发请求不会串用会话授权。
+# 设计：第一个请求的回调内发起重名请求，旧请求必须仍能收到批准。
+async def test_pending_id_collision() -> None:
+    mgr = PermissionManager(timeout_s=0.1)
+
+    # 模拟另一个会话与当前会话几乎同时申请相同的调用编号。
+    async def collide(event: dict[str, Any]) -> None:
+        assert await _check(mgr, "bash", {"command": "ls"}, session="b") == ("auto_deny", {})
+        mgr.respond("uid", "allow_session")
+
+    result = await mgr.check_and_wait("uid", "bash", {"command": "pwd"}, "a", collide)
+    assert result == (True, "allow_session")
+
+
+# 功能：旧版手写工具名仍能触发拒绝，旧版导航允许不能越过站点审批。
+# 设计：加载含点号与冒号的工具名，新增一项授权后重启再次验证拒绝仍生效。
+async def test_legacy_policy_names(tmp_path: Path) -> None:
+    policy = tmp_path / "policy.toml"
+    policy.write_text('[always]\ndocs__repo.lookup = "deny"\napi__do:x = "deny"\nplaywright__browser_navigate = "allow"\n')
+    mgr = PermissionManager(policy_file=policy)
+    _, event = await _check(mgr, "playwright__browser_navigate", {"url": "https://example.org/"}, "always_allow")
+    assert event["scope"] == "https://example.org"
+    mgr = PermissionManager(policy_file=policy)
+    for tool in ("docs__repo.lookup", "api__do:x"):
+        assert await _check(mgr, tool, {}) == ("auto_deny", {})
+
+
+# 功能：无法保存工作区授权时仅本次放行。
+# 设计：模拟不可写的配置目录，确认下一次同类调用仍需审批。
+async def test_persistence_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mgr = PermissionManager(policy_file=tmp_path / "policy.toml")
+
+    # 模拟策略保存时发生写入错误。
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("read only")
+
+    monkeypatch.setattr("mini_claude.core.permissions.manager.save_policy_file", fail)
+    assert (await _check(mgr, "bash", {"command": "ls"}, "always_allow"))[0] == "allow_once"
+    assert (await _check(mgr, "bash", {"command": "ls"}, session="b"))[0] == "deny_once"

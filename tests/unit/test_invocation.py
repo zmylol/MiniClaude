@@ -176,3 +176,36 @@ async def test_runtime_exception_gives_runtime_error() -> None:
 async def test_started_event_always_first() -> None:
     result, events = await _run(ToolRegistry(), _call("nonexistent"))
     assert events[0].type == "tool.call_started"  # type: ignore[attr-defined]
+
+
+# 功能：审批完成后并发创建文件或更换路径时，不得执行超出原授权的操作。
+# 设计：在已授权事件处理器里制造变化，核对现有文件内容和最终错误，避免读到外部数据。
+@pytest.mark.parametrize("tool_name", ["write_file", "bash"])
+async def test_changed_scope_before_execution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_name: str) -> None:
+    from mini_claude.core.tools.builtin.write_file import WriteFileTool
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    mgr = PermissionManager()
+    registry = ToolRegistry()
+    registry.register(WriteFileTool())
+    registry.register(BashTool())
+    bus = EventBus()
+    params = {"path": "doc", "content": "new"} if tool_name == "write_file" else {"command": "cat doc"}
+
+    # 模拟另一个并发任务抢在执行前创建文件或更新链接。
+    async def change(event: BaseModel) -> None:
+        if getattr(event, "type", "") == "permission.requested":
+            mgr.respond("t1", "allow_once")
+        if getattr(event, "type", "") == "permission.granted":
+            if tool_name == "write_file":
+                (root / "doc").write_text("first")
+            else:
+                (tmp_path / "outside").write_text("first")
+                (root / "doc").symlink_to(tmp_path / "outside")
+
+    bus.subscribe(change)
+    result = await invoke_tool(registry, _call(tool_name, params), bus, "r", permission_manager=mgr)
+    assert result.is_error and "first" not in result.content
+    assert (root / "doc").read_text() == "first"

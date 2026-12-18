@@ -8,7 +8,7 @@ import pytest
 
 from mini_claude.core.permissions.manager import PermissionManager
 from mini_claude.core.permissions.policy import PermissionDecision, ToolPolicy
-from mini_claude.core.permissions.storage import load_policy_file
+from mini_claude.core.permissions.storage import Grant, load_permissions
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -352,10 +352,11 @@ async def test_persistent_always_written_and_reloaded(tmp_path: pytest.TempPathF
     assert allowed is True
     assert policy_file.exists()
 
-    loaded = load_policy_file(policy_file)
-    assert loaded.get("bash") == "allow"
+    always, grants = load_permissions(policy_file)
+    assert "bash" not in always
+    assert grants == {Grant(str(Path.cwd()), "bash", "read", str(Path.cwd()))}
 
-    # 新 manager 加载同一文件，bash 应直接 auto_allow（无 OUTSIDE_CWD）
+    # 新 manager 加载同一文件，当前目录的简单读取可直接放行。
     mgr2 = PermissionManager(policy_file=policy_file)
     emitted2, emitter2 = await _collect_emitted()
     allowed2, decision2 = await mgr2.check_and_wait(
