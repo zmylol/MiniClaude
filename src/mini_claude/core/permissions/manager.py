@@ -93,7 +93,8 @@ class PermissionManager:
                 choices.insert(1, "allow_session")
 
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-        self._pending[tool_use_id] = _PendingRequest(future, session_id)
+        pending = _PendingRequest(future, session_id)
+        self._pending[tool_use_id] = pending
         try:
             await event_emitter({
                 "type": "permission.requested",
@@ -111,11 +112,13 @@ class PermissionManager:
                 raw = await asyncio.wait_for(future, timeout=self._timeout_s)
             else:
                 raw = await future
+            # 客户端可能已经回复，但在本协程恢复前关闭了会话。
+            if self._pending.get(tool_use_id) is not pending:
+                return False, "deny_once"
         except TimeoutError:
             return False, "timeout"
         finally:
-            pending = self._pending.get(tool_use_id)
-            if pending and pending.future is future:
+            if self._pending.get(tool_use_id) is pending:
                 self._pending.pop(tool_use_id)
 
         # 老客户端可能仍提供整工具授权；只执行用户本次明确同意的调用。

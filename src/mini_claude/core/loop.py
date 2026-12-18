@@ -165,7 +165,8 @@ class AgentLoop:
             request = compact_playwright_snapshots(context.messages)
             has_images = any(without_tool_images(msg) != msg for msg in request)
             feedback = "" if final_step else _execution_feedback(recent)
-            if not final_step and not feedback and scripts_after_browser == 2:
+            if not final_step and not feedback and (scripts_after_browser or 0) >= 2:
+                scripts_after_browser = None
                 feedback = (
                     "\n\n## Execution feedback\nRepeated shell scripts need separate approval. "
                     "For browser research, use playwright__browser_* and reuse page snapshots. "
