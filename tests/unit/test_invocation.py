@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
+import pytest
 from pydantic import BaseModel
 
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.types import ToolCallBlock
+from mini_claude.core.permissions.manager import PermissionManager
 from mini_claude.core.tools.base import BaseTool, ToolResult
+from mini_claude.core.tools.builtin.bash import BashTool
 from mini_claude.core.tools.invocation import invoke_tool
 from mini_claude.core.tools.registry import ToolRegistry
 
@@ -74,6 +78,35 @@ async def _run(
 
 
 # --- tests -------------------------------------------------------------------
+
+
+# 功能：审批期间工作目录别名发生变化时仍在原先确认的真实目录执行。
+# 设计：在收到审批请求后将目录链接改指向工作区内另一个目录，再核对子进程实际路径。
+async def test_bash_cwd_pinned_before_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    first = tmp_path / "first"
+    first.mkdir()
+    second = tmp_path / "second"
+    second.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(first)
+    manager = PermissionManager()
+    registry = ToolRegistry()
+    registry.register(BashTool())
+    bus = EventBus()
+
+    # 模拟用户确认请求前，链接被其他任务更新。
+    async def approve(event: BaseModel) -> None:
+        if getattr(event, "type", "") == "permission.requested":
+            alias.unlink()
+            alias.symlink_to(second)
+            manager.respond("t1", "allow_once")
+
+    bus.subscribe(approve)
+    call = _call("bash", {"command": "pwd; true", "cwd": "alias"})
+    result = await invoke_tool(registry, call, bus, "r", permission_manager=manager)
+    assert alias.resolve() == second.resolve()
+    assert Path(result.content.strip()).resolve() == first.resolve()
 
 
 # 功能：验证正常调用时返回工具内容且发布 started + finished 事件
