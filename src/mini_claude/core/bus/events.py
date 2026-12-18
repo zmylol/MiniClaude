@@ -180,6 +180,9 @@ class PermissionRequestedEvent(BaseModel):
     tool_name: str
     params: dict[str, Any]
     param_preview: str
+    reason: str = ""
+    scope: str = ""
+    choices: list[str] = Field(default_factory=list)
     session_id: str
     ts: str
 
@@ -188,7 +191,7 @@ class PermissionGrantedEvent(BaseModel):
     type: Literal["permission.granted"] = "permission.granted"
     run_id: str
     tool_use_id: str
-    # "allow_once" | "always_allow" | "auto_allow"
+    # "allow_once" | "allow_session" | "always_allow" | "auto_allow"
     decision: str
     ts: str
 

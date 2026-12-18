@@ -14,6 +14,7 @@ from mini_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, STEP_BUDGET_HEADER,
 from mini_claude.core.llm.messages import without_tool_images
 from mini_claude.core.llm.types import ToolCallBlock
 from mini_claude.core.tools.base import ToolResult
+from mini_claude.core.tools.builtin.bash import simple_read
 from mini_claude.core.tools.invocation import invoke_tool
 from mini_claude.core.tools.registry import ToolRegistry
 
@@ -30,6 +31,12 @@ _READS = {
     "playwright__browser_take_screenshot",
 }
 _POLLING = {"agent_result", "task_get", "task_list", "playwright__browser_wait_for"}
+_PAGE_STATUS = re.compile(
+    r'^[ \t]*- (?:Page Title: |heading ")'
+    r'(?:(?P<verification>verify you are human|人机验证|安全验证)'
+    r'|(?P<empty>no results(?: found)?|未找到相关结果|暂无搜索结果))[.!。]?(?="|$)',
+    re.I | re.M,
+)
 
 
 class _Observation(NamedTuple):
@@ -37,13 +44,28 @@ class _Observation(NamedTuple):
     params: dict[str, object]
     failed: bool
     fingerprint: int
+    page_status: str | None
 
 
-# 只比较失败和只读操作，截图只保留进程内指纹，避免在移除图片后继续引用原图。
+# 记录失败、只读操作和明确的页面状态，截图只保留进程内指纹。
 def _observe(call: ToolCallBlock, result: ToolResult) -> _Observation | None:
-    if call.name in _POLLING or (not result.is_error and call.name not in _READS):
+    if call.name in _POLLING:
         return None
     text = result.content
+    page_status = None
+    if not result.is_error:
+        if call.name == "bash":
+            command = str(call.input.get("command", ""))
+            cwd = str(call.input.get("cwd", "."))
+            if text.strip() in ("", "[no output]") or simple_read(command, cwd) is None:
+                return None
+        elif call.name in ("playwright__browser_navigate", "playwright__browser_snapshot"):
+            if match := _PAGE_STATUS.search(text):
+                page_status = match.lastgroup
+            elif call.name not in _READS:
+                return None
+        elif call.name not in _READS:
+            return None
     if call.name == "playwright__browser_snapshot":
         text = re.sub(r"(?m)^### Snapshot r\d+$", "### Snapshot", text)
     parts = tuple(
@@ -51,11 +73,16 @@ def _observe(call: ToolCallBlock, result: ToolResult) -> _Observation | None:
         for block in result.content_blocks or ()
     )
     fingerprint = hash((result.error_type, text, parts))
-    return _Observation(call.name, call.input, result.is_error, fingerprint)
+    return _Observation(call.name, call.input, result.is_error, fingerprint, page_status)
 
 
-# 仅在整轮操作和结果重复时提醒，参数、页面内容和错误正文不进入系统提示。
+# 提醒整轮重复操作和明确的页面阻塞，参数、页面内容和错误正文不进入系统提示。
 def _execution_feedback(recent: list[list[_Observation]]) -> str:
+    if recent and all(item.page_status == "verification" for item in recent[-1]):
+        return (
+            "\n\n## Execution feedback\nThe page appears to require human verification. "
+            "Stop retrying this page. Use another source or report the blocker."
+        )
     if len(recent) < 2:
         return ""
     failed = any(item.failed for item in recent[-1])
@@ -65,6 +92,10 @@ def _execution_feedback(recent: list[list[_Observation]]) -> str:
         item.failed for item in recent[-2]
     ):
         reason = "The same two failing steps have repeated."
+    elif len(recent) >= 3 and all(
+        item.page_status == "empty" for batch in recent[-3:] for item in batch
+    ):
+        reason = "Three consecutive searches appear to have returned no results."
     elif len(recent) >= 3 and recent[-1] == recent[-2] == recent[-3]:
         reason = "Three consecutive reads returned the same information."
     else:
@@ -122,6 +153,7 @@ class AgentLoop:
     # 驱动 plan→act→observe 循环直到上下文终止；CancelledError 向上传播
     async def run(self, context: ExecutionContext) -> None:
         recent: list[list[_Observation]] = []
+        scripts_after_browser: int | None = None
         while not context.is_done():
             context.step += 1
             final_step = context.step >= context.max_steps
@@ -133,6 +165,12 @@ class AgentLoop:
             request = compact_playwright_snapshots(context.messages)
             has_images = any(without_tool_images(msg) != msg for msg in request)
             feedback = "" if final_step else _execution_feedback(recent)
+            if not final_step and not feedback and scripts_after_browser == 2:
+                feedback = (
+                    "\n\n## Execution feedback\nRepeated shell scripts need separate approval. "
+                    "For browser research, use playwright__browser_* and reuse page snapshots. "
+                    "Use read_file and write_file for local material when available."
+                )
             try:
                 response = await self._provider.chat(
                     messages=request,
@@ -186,6 +224,16 @@ class AgentLoop:
                         permission_manager=self._permission_manager,
                         session_id=self._session_id,
                     )
+                    # 只提示浏览后连续改用脚本的情况，保留显式要求的脚本工作流。
+                    if tc.name.startswith("playwright__browser_"):
+                        scripts_after_browser = 0
+                    elif scripts_after_browser is not None:
+                        if tc.name == "bash" and simple_read(
+                            str(tc.input.get("command", "")), str(tc.input.get("cwd", "."))
+                        ) is None:
+                            scripts_after_browser += 1
+                        else:
+                            scripts_after_browser = None
                     if result.content_blocks:
                         received_images = True
                     observation = _observe(tc, result)

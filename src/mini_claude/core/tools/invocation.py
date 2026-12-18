@@ -18,7 +18,7 @@ from mini_claude.core.bus.events import (
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.types import ToolCallBlock
 from mini_claude.core.tools.base import ToolResult
-from mini_claude.core.tools.errors import RateLimitedError
+from mini_claude.core.tools.errors import RetryableToolError
 from mini_claude.core.tools.registry import ToolRegistry
 
 if TYPE_CHECKING:
@@ -27,7 +27,6 @@ if TYPE_CHECKING:
 _DEFAULT_TIMEOUT: float = 120.0
 _MAX_RETRIES: int = 2
 _RETRY_BASE_S: float = 2.0  # backoff base; tests can monkeypatch to 0
-_RETRYABLE: frozenset[str] = frozenset({"runtime_error", "rate_limited"})
 
 
 def _now() -> str:
@@ -93,9 +92,11 @@ async def invoke_tool(
             "runtime_error", f"unknown tool: {tool_call.name}", elapsed(),
         )
 
+    params = dict(tool_call.input)
     if tool.params_model is not None:
         try:
-            tool.params_model.model_validate(dict(tool_call.input))
+            # 审批和执行使用同一份校验后的显式参数，固定 cwd 等规范化路径。
+            params = tool.params_model.model_validate(params).model_dump(exclude_unset=True)
         except ValidationError as exc:
             return await _fail(
                 bus, run_id, tool_call,
@@ -103,13 +104,16 @@ async def invoke_tool(
             )
 
     if permission_manager is not None:
+        approved = permission_manager.assessment(tool_call.name, params)
+
+        # 将审批请求关联到本次运行。
         async def _emit_permission(raw: dict[str, Any]) -> None:
             await bus.publish(PermissionRequestedEvent(**raw, run_id=run_id))
 
         allowed, decision = await permission_manager.check_and_wait(
             tool_use_id=tool_call.id,
             tool_name=tool_call.name,
-            params=dict(tool_call.input),
+            params=params,
             session_id=session_id,
             event_emitter=_emit_permission,
         )
@@ -141,35 +145,30 @@ async def invoke_tool(
                 elapsed(),
             )
 
-    for attempt in range(1, _MAX_RETRIES + 2):
-        error_class: str | None = None
-        error_message: str | None = None
-
+    attempt = 1
+    while True:
         try:
-            result = await asyncio.wait_for(
-                tool.invoke(dict(tool_call.input)), timeout=timeout
-            )
-            ms = elapsed()
-
-            if result.is_error:
-                error_class = result.error_type or "runtime_error"
-                error_message = result.content
-            else:
-                await bus.publish(
-                    ToolCallFinishedEvent(
-                        run_id=run_id,
-                        tool_use_id=tool_call.id,
-                        tool_name=tool_call.name,
-                        elapsed_ms=ms,
-                        output=result.content,
-                        ts=_now(),
+            # 事件处理器和并发任务可能改变实际目标，每次执行前复核，禁止只读降级到 Shell。
+            invocation = dict(params)
+            if permission_manager is not None:
+                if permission_manager.assessment(tool_call.name, params) != approved:
+                    return await _fail(
+                        bus, run_id, tool_call, "permission_denied",
+                        "Target or permission changed. Request approval again.", elapsed(),
                     )
-                )
-                return result
-
-        except RateLimitedError as exc:
-            error_class = "rate_limited"
-            error_message = str(exc)
+                if approved.operation == "create":
+                    invocation["_create_only"] = True
+            async with asyncio.timeout(timeout):
+                result = await tool.invoke(invocation)
+        except RetryableToolError as exc:
+            failure = await _fail(
+                bus, run_id, tool_call, exc.error_type, str(exc), elapsed(), attempt=attempt,
+            )
+            if attempt > _MAX_RETRIES:
+                return failure
+            await asyncio.sleep(_RETRY_BASE_S * (2 ** (attempt - 1)))
+            attempt += 1
+            continue
         except TimeoutError:
             return await _fail(
                 bus, run_id, tool_call,
@@ -177,33 +176,24 @@ async def invoke_tool(
                 attempt=attempt,
             )
         except Exception as exc:
-            error_class = "runtime_error"
-            error_message = str(exc)
-
-        assert error_class is not None and error_message is not None
-        ms = elapsed()
-
-        if error_class in _RETRYABLE and attempt <= _MAX_RETRIES:
-            await bus.publish(
-                ToolCallFailedEvent(
-                    run_id=run_id,
-                    tool_use_id=tool_call.id,
-                    tool_name=tool_call.name,
-                    error_class=error_class,
-                    error_message=error_message,
-                    elapsed_ms=ms,
-                    attempt=attempt,
-                    ts=_now(),
-                )
+            return await _fail(
+                bus, run_id, tool_call, "runtime_error", str(exc), elapsed(), attempt=attempt,
             )
-            await asyncio.sleep(_RETRY_BASE_S * (2 ** (attempt - 1)))
-            continue
 
-        return await _fail(
-            bus, run_id, tool_call,
-            error_class, error_message, ms,
-            attempt=attempt,
+        if result.is_error:
+            return await _fail(
+                bus, run_id, tool_call, result.error_type or "runtime_error",
+                result.content, elapsed(), attempt=attempt,
+            )
+
+        await bus.publish(
+            ToolCallFinishedEvent(
+                run_id=run_id,
+                tool_use_id=tool_call.id,
+                tool_name=tool_call.name,
+                elapsed_ms=elapsed(),
+                output=result.content,
+                ts=_now(),
+            )
         )
-
-    # unreachable, but keeps mypy happy
-    return ToolResult(content="internal error", is_error=True, error_type="runtime_error")
+        return result

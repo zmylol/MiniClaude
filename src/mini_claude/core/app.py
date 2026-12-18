@@ -34,6 +34,7 @@ from mini_claude.core.bus.commands import (
     SessionSendMessageResult,
 )
 from mini_claude.core.bus.envelope import EventPushEnvelope
+from mini_claude.core.bus.events import SessionClosedEvent
 from mini_claude.core.config import MiniConfig, get_config
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.provider import AnthropicProvider
@@ -222,6 +223,13 @@ class CoreApp:
             policy_file=policy_file,
             timeout_s=self._config.permission.timeout_s,
         )
+
+        # 普通会话与单次运行关闭时一并撤销临时授权和待处理请求。
+        async def release_permissions(event: BaseModel) -> None:
+            if isinstance(event, SessionClosedEvent) and self._permission_manager is not None:
+                self._permission_manager.cancel_session(event.session_id, reason="session_closed")
+
+        self._bus.subscribe(release_permissions)
         logger.info(
             "permission manager: timeout_s=%.1f  persistent=%d entries",
             self._config.permission.timeout_s,

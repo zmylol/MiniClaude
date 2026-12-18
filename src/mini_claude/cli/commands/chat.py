@@ -9,6 +9,7 @@ from mini_claude.core.transport.socket_client import IpcError, SocketClient
 
 _DECISION_MAP: dict[str, str] = {
     "y": "allow_once",
+    "s": "allow_session",
     "a": "always_allow",
     "n": "deny_once",
     "d": "always_deny",
@@ -19,7 +20,9 @@ class ChatPrinter:
     # 初始化 chat 模式的流式输出状态和待审批权限请求
     def __init__(self) -> None:
         self._inline = False
-        self.pending_permission_id: str | None = None
+        self.session_id: str | None = None
+        self.pending: dict[str, dict[str, Any]] = {}
+        self.ready = asyncio.Event()
 
     # 若当前 LLM token 尚未换行，则补一个换行
     def _ensure_newline(self) -> None:
@@ -40,16 +43,14 @@ class ChatPrinter:
             self._ensure_newline()
             print(f"[tool] {event.get('tool_name', '')}")
         elif t == "permission.requested":
-            self._ensure_newline()
-            tool_name = str(event.get("tool_name", ""))
-            param_preview = str(event.get("param_preview", ""))
-            tool_use_id = str(event.get("tool_use_id", ""))
-            print(f"[permission] {tool_name}  {param_preview}")
-            print("  y=allow once  a=always allow  n=deny once  d=always deny")
-            self.pending_permission_id = tool_use_id
+            if event.get("session_id", self.session_id) == self.session_id:
+                self._ensure_newline()
+                self.pending[event["tool_use_id"]] = event
+                self.ready.set()
+        elif t in ("permission.granted", "permission.denied"):
+            self.pending.pop(event["tool_use_id"], None)
         elif t == "session.waiting_for_input":
             self._ensure_newline()
-            self.pending_permission_id = None
             print("[waiting for input]")
         elif t == "session.closed":
             self._ensure_newline()
@@ -60,6 +61,46 @@ class ChatPrinter:
 async def _readline(prompt: str) -> str:
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, input, prompt)
+
+
+# 等待本轮消息完成期间依次处理审批，避免阻塞接收核心事件的协程。
+async def _send_message(client: SocketClient, printer: ChatPrinter, content: str) -> None:
+    sending = asyncio.create_task(client.send_command(
+        "session.send_message", {"session_id": printer.session_id, "content": content},
+    ))
+    sending.add_done_callback(lambda _: printer.ready.set())
+    try:
+        while not sending.done():
+            if not printer.pending:
+                printer.ready.clear()
+                await printer.ready.wait()
+                continue
+            uid, event = next(iter(printer.pending.items()))
+            params = event.get("params") or {}
+            preview = event.get("param_preview", "")
+            if event["tool_name"] == "bash":
+                preview = f"cwd={params.get('cwd') or '.'!r}  $ {params.get('command', preview)!r}"
+            print(f"[permission] {event['tool_name']}  {preview}")
+            for field in ("reason", "scope"):
+                if event.get(field):
+                    print(f"  {field}  {event[field]!r}")
+            choices = event.get("choices") or [
+                "allow_once", "always_allow", "deny_once", "always_deny",
+            ]
+            keys = {k: d for k, d in _DECISION_MAP.items() if d in choices}
+            labels = {d: d.replace("_", " ") for d in choices}
+            if event.get("choices"):
+                labels["always_allow"] = "allow in workspace"
+                labels["always_deny"] = "deny tool globally"
+            print("  ".join(f"{k}={labels[d]}" for k, d in keys.items()))
+            decision = keys.get((await _readline("> ")).strip().lower())
+            if decision and printer.pending.pop(uid, None):
+                await client.send_command(
+                    "permission.respond", {"tool_use_id": uid, "decision": decision},
+                )
+        await sending
+    finally:
+        sending.cancel()
 
 
 # 异步核心：创建 chat session，循环读取用户输入并发送到 daemon；权限请求时优先处理审批
@@ -85,36 +126,16 @@ async def _chat_async(config: MiniConfig) -> int:
         )
         created = await client.send_command("session.create", {"mode": "chat"})
         session_id = str(created["session_id"])
+        printer.session_id = session_id
         print(f"[session: {session_id}]")
 
         while True:
             try:
-                line = await _readline("> ")
+                content = (await _readline("> ")).strip()
+                if content:
+                    await _send_message(client, printer, content)
             except (EOFError, KeyboardInterrupt):
                 break
-            content = line.strip()
-            if not content:
-                continue
-
-            # 有待审批的权限请求时，将用户输入解释为决策而非聊天消息
-            if printer.pending_permission_id:
-                decision = _DECISION_MAP.get(content.lower())
-                if decision is None:
-                    print("  enter y (allow once), a (always allow), "
-                          "n (deny once), d (always deny)")
-                    continue
-                tool_use_id = printer.pending_permission_id
-                printer.pending_permission_id = None
-                await client.send_command(
-                    "permission.respond",
-                    {"tool_use_id": tool_use_id, "decision": decision},
-                )
-                continue
-
-            await client.send_command(
-                "session.send_message",
-                {"session_id": session_id, "content": content},
-            )
 
         await client.send_command("session.close", {"session_id": session_id})
     except IpcError as e:

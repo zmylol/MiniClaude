@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC
@@ -12,16 +11,18 @@ from typing import Any
 
 from mini_claude.core.permissions.policy import (
     DEFAULT_POLICIES,
+    Assessment,
     PermissionDecision,
     ToolPolicy,
-    matches_outside_cwd,
+    assess,
     param_preview,
 )
-from mini_claude.core.permissions.storage import load_policy_file, save_policy_file
+from mini_claude.core.permissions.storage import Grant, load_permissions, save_policy_file
 
 logger = logging.getLogger(__name__)
 
 
+# 生成审批事件的 UTC 时间戳。
 def _now() -> str:
     return datetime.datetime.now(UTC).isoformat()
 
@@ -30,11 +31,11 @@ def _now() -> str:
 class _PendingRequest:
     future: asyncio.Future[str]
     session_id: str
-    tool_name: str
 
 
 # 管理工具调用权限：策略评估、用户审批挂起、session 级和持久化 always 缓存、超时
 class PermissionManager:
+    # 会话授权只保存在内存，工作区授权随策略文件加载。
     def __init__(
         self,
         policies: dict[str, ToolPolicy] | None = None,
@@ -45,21 +46,24 @@ class PermissionManager:
         self._policies: dict[str, ToolPolicy] = policies or dict(DEFAULT_POLICIES)
         # tool_use_id → pending Future + metadata
         self._pending: dict[str, _PendingRequest] = {}
-        # (session_id, tool_name) → "allow" | "deny"（session 内存，重启丢失）
-        self._session_always: dict[tuple[str, str], str] = {}
-        # tool_name → "allow" | "deny"（持久化，从 policy_file 加载）
-        self._policy_file = policy_file
-        self._persistent_always: dict[str, str] = (
-            load_policy_file(policy_file) if policy_file is not None else {}
-        )
+        self._session_grants: set[tuple[str, Grant]] = set()
+        self._policy_file = policy_file.expanduser() if policy_file else None
+        self._always: dict[str, str] = {}
+        self._grants: set[Grant] = set()
+        if self._policy_file:
+            self._always, self._grants = load_permissions(self._policy_file)
         # 0 表示不超时
         self._timeout_s = timeout_s
 
-    # 对工具名 + 参数执行 4 层静态评估，不挂起
+    # 在审批和实际执行时使用同一策略，整工具拒绝优先。
+    def assessment(self, tool_name: str, params: dict[str, Any]) -> Assessment:
+        if self._always.get(tool_name) == "deny":
+            return Assessment(PermissionDecision.DENY)
+        return assess(tool_name, params, self._policies.get(tool_name))
+
+    # 对工具名和参数执行静态评估，不挂起
     def evaluate(self, tool_name: str, params: dict[str, Any]) -> PermissionDecision:
-        from mini_claude.core.permissions.policy import evaluate
-        policy = self._policies.get(tool_name)
-        return evaluate(tool_name, params, policy)
+        return self.assessment(tool_name, params).decision
 
     # 检查权限；如需 ask 则向客户端发事件并等待响应；返回 (allowed, decision_str)
     async def check_and_wait(
@@ -70,127 +74,86 @@ class PermissionManager:
         session_id: str,
         event_emitter: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> tuple[bool, str]:
-        command = str(params.get("command", "")) if tool_name == "bash" else ""
-        policy = self._policies.get(tool_name)
+        access = self.assessment(tool_name, params)
+        if tool_use_id in self._pending or access.decision == PermissionDecision.DENY:
+            return False, "auto_deny"
+        if access.decision == PermissionDecision.ALLOW:
+            return True, "auto_allow"
 
-        # Tier 1: deny_patterns（bash only，不可被缓存绕过）
-        if command and policy:
-            for pat in policy.deny_patterns:
-                if re.search(pat, command):
-                    logger.debug("permission: deny_pattern hit tool=%s", tool_name)
-                    return False, "auto_deny"
+        grant = Grant(str(Path.cwd()), tool_name, access.operation, access.scope)
+        choices = ["allow_once", "deny_once"]
+        if access.operation:
+            # 旧整工具授权仅在可确认的简单只读 Bash 调用上沿用。
+            if access.operation == "read" and self._always.get(tool_name) == "allow":
+                return True, "auto_allow"
+            if grant in self._grants or (session_id, grant) in self._session_grants:
+                return True, "auto_allow"
+            choices = ["allow_once", "always_allow", "deny_once", "always_deny"]
+            if session_id:
+                choices.insert(1, "allow_session")
 
-        # Tier 2: OUTSIDE_CWD_HEURISTICS（bash only，强制 ASK，不可被任何缓存绕过）
-        outside_cwd = bool(command and matches_outside_cwd(command))
-
-        if not outside_cwd:
-            # Tier 3: session always 缓存
-            session_key = (session_id, tool_name)
-            if session_key in self._session_always:
-                cached = self._session_always[session_key]
-                logger.debug("permission: session cache hit tool=%s decision=%s", tool_name, cached)
-                return cached == "allow", f"auto_{cached}"
-
-            # Tier 4: persistent always（跨 session）
-            if tool_name in self._persistent_always:
-                cached = self._persistent_always[tool_name]
-                logger.debug("permission: persistent cache hit tool=%s decision=%s", tool_name, cached)
-                return cached == "allow", f"auto_{cached}"
-
-            # Tier 5: allow_patterns（bash only）
-            if command and policy:
-                for pat in policy.allow_patterns:
-                    if re.search(pat, command):
-                        return True, "auto_allow"
-
-            # Tier 6: tool default
-            if policy is not None:
-                if policy.default == PermissionDecision.ALLOW:
-                    return True, "auto_allow"
-                if policy.default == PermissionDecision.DENY:
-                    return False, "auto_deny"
-            # default == ASK（bash、unknown tool）→ fall through to Future
-
-        # ASK 路径（来自 OUTSIDE_CWD 强制 ASK，或 default=ASK）
-        loop = asyncio.get_event_loop()
-        future: asyncio.Future[str] = loop.create_future()
-        self._pending[tool_use_id] = _PendingRequest(
-            future=future,
-            session_id=session_id,
-            tool_name=tool_name,
-        )
-
-        await event_emitter(
-            {
+        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self._pending[tool_use_id] = _PendingRequest(future, session_id)
+        try:
+            await event_emitter({
                 "type": "permission.requested",
                 "tool_use_id": tool_use_id,
                 "tool_name": tool_name,
                 "params": params,
                 "param_preview": param_preview(tool_name, params),
+                "reason": access.reason,
+                "scope": access.scope or "仅本次调用",
+                "choices": choices,
                 "session_id": session_id,
                 "ts": _now(),
-            }
-        )
-
-        try:
+            })
             if self._timeout_s > 0:
                 raw = await asyncio.wait_for(future, timeout=self._timeout_s)
             else:
                 raw = await future
-        except asyncio.TimeoutError:
-            self._pending.pop(tool_use_id, None)
-            logger.info("permission: timeout tool_use_id=%s tool=%s", tool_use_id, tool_name)
+        except TimeoutError:
             return False, "timeout"
+        finally:
+            pending = self._pending.get(tool_use_id)
+            if pending and pending.future is future:
+                self._pending.pop(tool_use_id)
 
-        allowed = self._apply_response(raw, session_id, tool_name)
-        return allowed, raw
+        # 老客户端可能仍提供整工具授权；只执行用户本次明确同意的调用。
+        if raw not in choices:
+            raw = "allow_once" if raw in ("always_allow", "allow_session") else "deny_once"
+        if raw == "deny_once":
+            return False, raw
+        # 等待时文件可能被创建、被换成链接或由其他请求设为拒绝。
+        if raw != "always_deny" and self.assessment(tool_name, params) != access:
+            return False, "deny_once"
+        if raw == "allow_session":
+            self._session_grants.add((session_id, grant))
+        if raw in ("always_allow", "always_deny"):
+            if raw == "always_deny":
+                self._always[tool_name] = "deny"
+            grants = self._grants | {grant} if raw == "always_allow" else self._grants
+            if self._policy_file:
+                try:
+                    save_policy_file(self._always, self._policy_file, grants=grants)
+                except OSError:
+                    logger.exception("permission: failed to save policy %s", self._policy_file)
+                    if raw == "always_allow":
+                        return True, "allow_once"
+            self._grants = grants
+        return raw != "always_deny", raw
 
     # 处理客户端返回的审批决策，resolve 对应 Future
     def respond(self, tool_use_id: str, decision: str) -> None:
-        req = self._pending.pop(tool_use_id, None)
+        req = self._pending.get(tool_use_id)
         if req is None:
             logger.warning("permission.respond: unknown tool_use_id=%s", tool_use_id)
             return
         if not req.future.done():
             req.future.set_result(decision)
 
-    # 应用审批决策，更新 session + persistent 缓存，返回是否放行
-    def _apply_response(self, decision: str, session_id: str, tool_name: str) -> bool:
-        allow = decision in ("allow_once", "always_allow")
-        if decision == "always_allow":
-            self._session_always[(session_id, tool_name)] = "allow"
-            self._persistent_always[tool_name] = "allow"
-            logger.info(
-                "permission: always allow tool=%s policy_file=%s persistent=%s",
-                tool_name, self._policy_file, self._persistent_always,
-            )
-            if self._policy_file is not None:
-                try:
-                    save_policy_file(self._persistent_always, self._policy_file)
-                    logger.info("permission: policy.toml written path=%s", self._policy_file)
-                except Exception:
-                    logger.exception("permission: failed to write policy.toml path=%s", self._policy_file)
-            else:
-                logger.warning("permission: policy_file is None, skipping persistence")
-        elif decision == "always_deny":
-            self._session_always[(session_id, tool_name)] = "deny"
-            self._persistent_always[tool_name] = "deny"
-            logger.info(
-                "permission: always deny tool=%s policy_file=%s persistent=%s",
-                tool_name, self._policy_file, self._persistent_always,
-            )
-            if self._policy_file is not None:
-                try:
-                    save_policy_file(self._persistent_always, self._policy_file)
-                    logger.info("permission: policy.toml written path=%s", self._policy_file)
-                except Exception:
-                    logger.exception("permission: failed to write policy.toml path=%s", self._policy_file)
-            else:
-                logger.warning("permission: policy_file is None, skipping persistence")
-        return allow
-
     # 客户端断连时拒绝该 session 所有待审批请求，防止 Future 永久挂起
     def cancel_session(self, session_id: str, reason: str = "client_disconnected") -> None:
+        self._session_grants = {item for item in self._session_grants if item[0] != session_id}
         to_cancel = [
             uid for uid, req in self._pending.items()
             if req.session_id == session_id

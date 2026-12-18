@@ -20,7 +20,7 @@ def image_summary(blocks: list[dict[str, Any]]) -> str:
 class ToolResult:
     content: str
     is_error: bool = False
-    # "runtime_error" | "tool_error" | "timeout" | "schema_error" | "permission_denied"
+    # 仅用于错误分类，工具须显式抛出 RetryableToolError 才允许自动重试。
     error_type: str | None = None
     # 仅在图文结果中设置；content 保留为可展示的简短说明。
     content_blocks: list[dict[str, Any]] | None = None

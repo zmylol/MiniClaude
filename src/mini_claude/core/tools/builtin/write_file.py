@@ -58,6 +58,8 @@ class WriteFileTool(BaseTool):
 
         path = Path(path_str)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        # 核心在参数校验后标记新建授权，排他打开以免并发写入变成覆盖。
+        with path.open("x" if params.get("_create_only") else "w", encoding="utf-8") as file:
+            file.write(content)
 
         return ToolResult(content=f"wrote {len(encoded)} bytes to {path_str}")

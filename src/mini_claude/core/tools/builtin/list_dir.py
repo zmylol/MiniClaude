@@ -71,7 +71,7 @@ class ListDirTool(BaseTool):
                 suffix = "/" if entry.is_dir() else ""
                 lines.append(f"{prefix}{connector}{entry.name}{suffix}")
                 count += 1
-                if entry.is_dir() and depth < max_depth:
+                if entry.is_dir() and not entry.is_symlink() and depth < max_depth:
                     extension = "    " if i == len(entries) - 1 else "│   "
                     _walk(entry, depth + 1, prefix + extension)
 

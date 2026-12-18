@@ -1,5 +1,13 @@
 from __future__ import annotations
 
 
-class RateLimitedError(Exception):
-    """Raised by a tool when the upstream service is rate-limiting the request."""
+class RetryableToolError(Exception):
+    """A transient failure the tool has confirmed is safe to replay."""
+
+    error_type = "transient_error"
+
+
+class RateLimitedError(RetryableToolError):
+    """The upstream service rejected the request before execution."""
+
+    error_type = "rate_limited"
