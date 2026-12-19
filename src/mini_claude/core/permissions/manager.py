@@ -4,11 +4,12 @@ import asyncio
 import datetime
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC
 from pathlib import Path
 from typing import Any
 
+from mini_claude.core.llm.base import LLMProvider
 from mini_claude.core.permissions.policy import (
     DEFAULT_POLICIES,
     Assessment,
@@ -17,6 +18,7 @@ from mini_claude.core.permissions.policy import (
     assess,
     param_preview,
 )
+from mini_claude.core.permissions.review import review, sensitive_access
 from mini_claude.core.permissions.storage import Grant, load_permissions, save_policy_file
 
 logger = logging.getLogger(__name__)
@@ -29,8 +31,8 @@ def _now() -> str:
 
 @dataclass
 class _PendingRequest:
-    future: asyncio.Future[str]
     session_id: str
+    future: asyncio.Future[str] | None = None
 
 
 # 管理工具调用权限：策略评估、用户审批挂起、session 级和持久化 always 缓存、超时
@@ -42,11 +44,14 @@ class PermissionManager:
         *,
         policy_file: Path | None = None,
         timeout_s: float = 60.0,
+        reviewer: LLMProvider | None = None,
     ) -> None:
+        self._reviewer = reviewer
         self._policies: dict[str, ToolPolicy] = policies or dict(DEFAULT_POLICIES)
         # tool_use_id → pending Future + metadata
         self._pending: dict[str, _PendingRequest] = {}
         self._session_grants: set[tuple[str, Grant]] = set()
+        self._closed_sessions: set[str] = set()
         self._policy_file = policy_file.expanduser() if policy_file else None
         self._always: dict[str, str] = {}
         self._grants: set[Grant] = set()
@@ -55,11 +60,27 @@ class PermissionManager:
         # 0 表示不超时
         self._timeout_s = timeout_s
 
+    @property
+    # 让执行模型根据当前审核方式选择合适的工具。
+    def auto_review(self) -> bool:
+        return self._reviewer is not None
+
     # 在审批和实际执行时使用同一策略，整工具拒绝优先。
-    def assessment(self, tool_name: str, params: dict[str, Any]) -> Assessment:
-        if self._always.get(tool_name) == "deny":
+    def assessment(
+        self, tool_name: str, params: dict[str, Any], session_id: str = "",
+    ) -> Assessment:
+        if session_id in self._closed_sessions or self._always.get(tool_name) == "deny":
             return Assessment(PermissionDecision.DENY)
-        return assess(tool_name, params, self._policies.get(tool_name))
+        access = assess(tool_name, params, self._policies.get(tool_name))
+        if (
+            self._reviewer is not None and access.decision != PermissionDecision.DENY
+            and sensitive_access(tool_name, params, access)
+        ):
+            return replace(
+                access, decision=PermissionDecision.ASK, requires_user=True,
+                reason="涉及敏感文件或凭据" + (f"，{access.reason}" if access.reason else ""),
+            )
+        return access
 
     # 对工具名和参数执行静态评估，不挂起
     def evaluate(self, tool_name: str, params: dict[str, Any]) -> PermissionDecision:
@@ -74,7 +95,7 @@ class PermissionManager:
         session_id: str,
         event_emitter: Callable[[dict[str, Any]], Awaitable[None]],
     ) -> tuple[bool, str]:
-        access = self.assessment(tool_name, params)
+        access = self.assessment(tool_name, params, session_id)
         if tool_use_id in self._pending or access.decision == PermissionDecision.DENY:
             return False, "auto_deny"
         if access.decision == PermissionDecision.ALLOW:
@@ -82,7 +103,7 @@ class PermissionManager:
 
         grant = Grant(str(Path.cwd()), tool_name, access.operation, access.scope)
         choices = ["allow_once", "deny_once"]
-        if access.operation:
+        if access.operation and not access.requires_user:
             # 旧整工具授权仅在可确认的简单只读 Bash 调用上沿用。
             if access.operation == "read" and self._always.get(tool_name) == "allow":
                 return True, "auto_allow"
@@ -92,17 +113,36 @@ class PermissionManager:
             if session_id:
                 choices.insert(1, "allow_session")
 
-        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-        pending = _PendingRequest(future, session_id)
+        pending = _PendingRequest(session_id)
         self._pending[tool_use_id] = pending
         try:
+            reason = access.reason
+            if self._reviewer is not None and not access.requires_user:
+                result = await review(self._reviewer, tool_use_id, tool_name, params, access)
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise asyncio.CancelledError
+                if (
+                    self._pending.get(tool_use_id) is not pending
+                    or self.assessment(tool_name, params, session_id) != access
+                ):
+                    return False, "deny_once"
+                if result is None:
+                    return True, "model_allow"
+                reason = result
+            if self._reviewer is not None and tool_name == "bash" and not access.operation:
+                reason += "。人工允许后将在沙箱外执行"
+
+            # 进入人工审批后才接受客户端响应，审核耗时不占用用户的答复时间。
+            future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+            pending.future = future
             await event_emitter({
                 "type": "permission.requested",
                 "tool_use_id": tool_use_id,
                 "tool_name": tool_name,
                 "params": params,
                 "param_preview": param_preview(tool_name, params),
-                "reason": access.reason,
+                "reason": reason,
                 "scope": access.scope or "仅本次调用",
                 "choices": choices,
                 "session_id": session_id,
@@ -127,7 +167,7 @@ class PermissionManager:
         if raw == "deny_once":
             return False, raw
         # 等待时文件可能被创建、被换成链接或由其他请求设为拒绝。
-        if raw != "always_deny" and self.assessment(tool_name, params) != access:
+        if raw != "always_deny" and self.assessment(tool_name, params, session_id) != access:
             return False, "deny_once"
         if raw == "allow_session":
             self._session_grants.add((session_id, grant))
@@ -151,11 +191,14 @@ class PermissionManager:
         if req is None:
             logger.warning("permission.respond: unknown tool_use_id=%s", tool_use_id)
             return
-        if not req.future.done():
+        if req.future is not None and not req.future.done():
             req.future.set_result(decision)
 
     # 客户端断连时拒绝该 session 所有待审批请求，防止 Future 永久挂起
     def cancel_session(self, session_id: str, reason: str = "client_disconnected") -> None:
+        # 父会话结束后，尚未开始调用工具的后台子任务也不得获得新的授权。
+        if reason == "session_closed" and self._reviewer is not None:
+            self._closed_sessions.add(session_id)
         self._session_grants = {item for item in self._session_grants if item[0] != session_id}
         to_cancel = [
             uid for uid, req in self._pending.items()
@@ -163,7 +206,7 @@ class PermissionManager:
         ]
         for uid in to_cancel:
             req = self._pending.pop(uid)
-            if not req.future.done():
+            if req.future is not None and not req.future.done():
                 logger.debug(
                     "permission: cancel pending tool_use_id=%s reason=%s", uid, reason
                 )

@@ -221,8 +221,10 @@ class AnthropicProvider:
                 # thinking blocks must be passed back verbatim in subsequent requests
                 thinking_blocks.append({"type": "thinking", "thinking": block.thinking, "signature": block.signature})
 
+        if not final_message.stop_reason:
+            raise ValueError("Incomplete model response: missing stop_reason")
         return LlmResponse(
-            stop_reason=final_message.stop_reason or "end_turn",
+            stop_reason=final_message.stop_reason,
             tool_calls=tool_calls,
             text=reply,
             thinking_blocks=thinking_blocks,

@@ -219,9 +219,12 @@ class CoreApp:
             self._bus.subscribe(self._trace_event_handler)
 
         policy_file = Path("~/.mini/policy.toml").expanduser()
+        auxiliary_provider = AnthropicProvider(self._config.llm.default_model)
+        reviewer = self._config.permission.reviewer
         self._permission_manager = PermissionManager(
             policy_file=policy_file,
             timeout_s=self._config.permission.timeout_s,
+            reviewer=auxiliary_provider if reviewer == "auto_review" else None,
         )
 
         # 普通会话与单次运行关闭时一并撤销临时授权和待处理请求。
@@ -231,7 +234,8 @@ class CoreApp:
 
         self._bus.subscribe(release_permissions)
         logger.info(
-            "permission manager: timeout_s=%.1f  persistent=%d entries",
+            "permission manager: reviewer=%s  timeout_s=%.1f  persistent=%d entries",
+            reviewer,
             self._config.permission.timeout_s,
             len(load_policy_file(policy_file)),
         )
@@ -241,7 +245,6 @@ class CoreApp:
         sessions_root = Path("~/.mini/sessions").expanduser()
         store = SessionStore(sessions_root)
         assert self._config is not None
-        compact_provider = AnthropicProvider(self._config.llm.default_model)
 
         self._mcp_manager = McpServerManager()
         if self._config.mcp.servers:
@@ -258,7 +261,7 @@ class CoreApp:
                 mcp_manager=self._mcp_manager,
             ),
             bus=self._bus,
-            provider=compact_provider,
+            provider=auxiliary_provider,
         )
 
         server = SocketServer(

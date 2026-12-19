@@ -104,7 +104,7 @@ async def invoke_tool(
             )
 
     if permission_manager is not None:
-        approved = permission_manager.assessment(tool_call.name, params)
+        approved = permission_manager.assessment(tool_call.name, params, session_id)
 
         # 将审批请求关联到本次运行。
         async def _emit_permission(raw: dict[str, Any]) -> None:
@@ -151,13 +151,15 @@ async def invoke_tool(
             # 事件处理器和并发任务可能改变实际目标，每次执行前复核，禁止只读降级到 Shell。
             invocation = dict(params)
             if permission_manager is not None:
-                if permission_manager.assessment(tool_call.name, params) != approved:
+                if permission_manager.assessment(tool_call.name, params, session_id) != approved:
                     return await _fail(
                         bus, run_id, tool_call, "permission_denied",
                         "Target or permission changed. Request approval again.", elapsed(),
                     )
                 if approved.operation == "create":
                     invocation["_create_only"] = True
+                if tool_call.name == "bash" and decision == "model_allow":
+                    invocation["_reviewed"] = True
             async with asyncio.timeout(timeout):
                 result = await tool.invoke(invocation)
         except RetryableToolError as exc:

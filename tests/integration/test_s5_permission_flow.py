@@ -7,15 +7,22 @@ commands must be safe (echo, true).
 """
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
+import pytest
 from pydantic import BaseModel
 
+from mini_claude.core.bus.events import PermissionRequestedEvent
 from mini_claude.core.config import MiniConfig
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.types import LlmResponse, ToolCallBlock
 from mini_claude.core.permissions.manager import PermissionManager
 from mini_claude.core.runner import AgentRunner
+from mini_claude.core.session.manager import SessionManager
+from mini_claude.core.session.store import SessionStore
 
 # ── stub providers ────────────────────────────────────────────────────────────
 
@@ -166,3 +173,61 @@ async def test_always_allow_cached_within_session(tmp_path: Path) -> None:
 
     assert perm_requested_count == 1
     assert outcome.status == "success"
+
+
+# 功能：并发任务按各自原始指令审批，同一轮可先自主执行，再转人工，拒绝后保留已有文件。
+# 设计：让两个会话共用权限管理器，交错审核，真实执行工具，核对审批事件与主模型的上下文隔离。
+async def test_automatic_review_and_handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    bus = EventBus()
+    requests = []
+    examined = []
+    barrier = asyncio.Barrier(2)
+
+    # 同步两次审批，保证两个会话同时处于审核阶段。
+    async def review(**kwargs):
+        await barrier.wait()
+        examined.append(json.loads(kwargs["messages"][0]["content"]))
+        return LlmResponse("end_turn", text="ALLOW")
+
+    reviewer = AsyncMock()
+    reviewer.chat.side_effect = review
+    permissions = PermissionManager(reviewer=reviewer, timeout_s=1)
+
+    # 记录实际发给用户的卡片，拒绝覆盖。
+    async def collect(event: BaseModel) -> None:
+        if isinstance(event, PermissionRequestedEvent):
+            requests.append(event.tool_use_id)
+            permissions.respond(event.tool_use_id, "deny_once")
+
+    # 模拟主模型在每个会话中先新建再尝试覆盖同名报告。
+    async def plan(messages, **kwargs):
+        name = messages[0]["content"]
+        if kwargs["step"] == 1:
+            return LlmResponse("tool_use", tool_calls=[
+                ToolCallBlock(name + text, "write_file", {"path": name, "content": text})
+                for text in ("first", "second")
+            ])
+        return LlmResponse("end_turn", text="done")
+
+    bus.subscribe(collect)
+    provider = AsyncMock()
+    provider.chat.side_effect = plan
+    store = SessionStore(tmp_path / "sessions")
+    sessions = SessionManager(store, lambda: _runner(provider, bus, permissions, tmp_path), bus)
+    names = ("a.md", "b.md")
+    chats = [await sessions.create("chat") for _ in names]
+    async with asyncio.timeout(4):
+        await asyncio.gather(*(sessions.send_message(s.id, name) for s, name in zip(chats, names)))
+    assert {item["user_request"]: item["params"]["path"] for item in examined} == {
+        name: name for name in names
+    }
+    assert sorted(requests) == [name + "second" for name in names]
+    for session, name in zip(chats, names):
+        assert Path(name).read_text() == "first"
+        assert "ALLOW" not in str(store.read_messages(session.id))
+        events = store.runs_dir(session.id) / session.run_ids[0] / "events.jsonl"
+        grants = [e for line in events.read_text().splitlines()
+                  if (e := json.loads(line))["type"] == "permission.granted" and e["run_id"] == session.run_ids[0]]
+        assert [e["decision"] for e in grants] == ["model_allow"]

@@ -16,6 +16,7 @@ from mini_claude.core.bus.events import (
     SkillInvokedEvent,
 )
 from mini_claude.core.events.bus import EventBus
+from mini_claude.core.permissions.review import user_request
 from mini_claude.core.runs import new_run_id
 from mini_claude.core.session.model import Session, SessionMode
 from mini_claude.core.session.store import SessionStore
@@ -121,14 +122,18 @@ class SessionManager:
                     )
 
             runner = self._runner_factory()
-            await runner.run_and_capture(
-                goal,
-                run_id=run_id,
-                session=session,
-                store=self._store,
-                system_prompt_override=system_prompt_override,
-                tool_whitelist=tool_whitelist,
-            )
+            token = user_request.set(content)
+            try:
+                await runner.run_and_capture(
+                    goal,
+                    run_id=run_id,
+                    session=session,
+                    store=self._store,
+                    system_prompt_override=system_prompt_override,
+                    tool_whitelist=tool_whitelist,
+                )
+            finally:
+                user_request.reset(token)
 
             session.updated_at = _now()
             if session.mode == "one_shot":

@@ -66,6 +66,11 @@ def _preview(s: str, n: int) -> str:
     return s[:n] + "…" if len(s) > n else s
 
 
+# 保留命令的换行和缩进，让终端控制符和不可见字符以转义文本出现。
+def _approval_text(value: str) -> str:
+    return "".join(c if c.isprintable() or c in "\n\t" else repr(c)[1:-1] for c in value)
+
+
 class LLMStreamBlock(Static):
     """在同一个 Static widget 中累积 LLM 流式 token。"""
 
@@ -122,6 +127,7 @@ class ToolCallBlock(Widget):
         self._elapsed_ms = 0
         self._is_error = False
         self._finished = False
+        self._model_approved = False
 
     # 详情初始隐藏，首次展开时再渲染
     def compose(self) -> ComposeResult:
@@ -141,6 +147,8 @@ class ToolCallBlock(Widget):
             line.append("执行中  ", ACCENT)
         elif self._is_error:
             line.append("失败  ", ERROR)
+        if self._model_approved:
+            line.append("模型已批准  ", MUTED)
         label, key = self._TARGETS.get(self._tool_name, (self._tool_name, ""))
         line.append(label, f"bold {TEXT}")
         if key:
@@ -164,6 +172,12 @@ class ToolCallBlock(Widget):
         else:
             detail.append(("\n" if self._finished else "") + params)
         self.query_one(".detail", Static).update(detail)
+
+    # 在原工具行标记模型审批，回放时尚未挂载的组件由 compose 读取状态。
+    def mark_model_approved(self) -> None:
+        self._model_approved = True
+        if self.children:
+            self._refresh_tool()
 
     # 工具调用完成时刷新已挂载的组件，保留当前折叠状态
     def set_result(self, output: str, elapsed_ms: int, *, is_error: bool = False) -> None:
@@ -197,17 +211,12 @@ class PermissionSelect(Static):
     }
     """
 
-    _CHOICES: tuple[tuple[str, str, str], ...] = (
-        ("allow_once",   "允许本次操作",     "y / 1"),
-        ("always_allow", "始终允许此工具",   "a / 2"),
-        ("deny_once",    "拒绝本次操作",     "n / 3"),
-        ("always_deny",  "始终拒绝此工具",   "d / 4"),
-    )
-    _KEY_MAP: dict[str, str] = {
-        "y": "allow_once",  "1": "allow_once",
-        "a": "always_allow","2": "always_allow",
-        "n": "deny_once",   "3": "deny_once",
-        "d": "always_deny", "4": "always_deny",
+    _OPTIONS = {
+        "allow_once": ("允许本次操作", "y1"),
+        "allow_session": ("本会话允许此范围", "s5"),
+        "always_allow": ("此工作区允许此范围", "a2"),
+        "deny_once": ("拒绝本次操作", "n3"),
+        "always_deny": ("所有会话拒绝此工具", "d4"),
     }
 
     # 用户作出权限决策时发布，携带工具 ID 和决策字符串
@@ -219,10 +228,13 @@ class PermissionSelect(Static):
             self.decision = decision
             super().__init__()
 
-    # 初始化控件，存储工具 ID（用于 IPC 回复）
-    def __init__(self, tool_use_id: str) -> None:
+    # 仅为核心提供的选项生成快捷键，旧事件保留原来的四种选择。
+    def __init__(self, tool_use_id: str, choices: list[str] | None = None) -> None:
         super().__init__("")
         self._tool_use_id = tool_use_id
+        self._choices = choices or ["allow_once", "always_allow", "deny_once", "always_deny"]
+        self._keys = {k: d for d in self._choices for k in self._OPTIONS[d][1]}
+        self._legacy = not choices
         self._cursor = 0
 
     # 挂载后立即交给键盘操作。
@@ -259,7 +271,11 @@ class PermissionSelect(Static):
     # 生成带光标高亮的选项列表文本
     def _render_ui(self) -> str:
         lines: list[str] = []
-        for i, (_, label, key_hint) in enumerate(self._CHOICES):
+        for i, decision in enumerate(self._choices):
+            label, keys = self._OPTIONS[decision]
+            if self._legacy and decision == "always_allow":
+                label = "始终允许此工具"
+            key_hint = " / ".join(keys)
             if i == self._cursor:
                 lines.append(f"[bold {ACCENT}]❯ {label}[/]  [{MUTED}]{key_hint}[/]")
             else:
@@ -280,17 +296,17 @@ class PermissionSelect(Static):
                 block.scroll_page_down(animate=False)
         elif key in ("up", "k"):
             event.stop()
-            self._cursor = (self._cursor - 1) % len(self._CHOICES)
+            self._cursor = (self._cursor - 1) % len(self._choices)
             self.update(self._render_ui())
         elif key in ("down", "j"):
             event.stop()
-            self._cursor = (self._cursor + 1) % len(self._CHOICES)
+            self._cursor = (self._cursor + 1) % len(self._choices)
             self.update(self._render_ui())
         elif key == "enter":
             event.stop()
-            self._pick(self._CHOICES[self._cursor][0])
+            self._pick(self._choices[self._cursor])
         else:
-            decision = self._KEY_MAP.get(key)
+            decision = self._keys.get(key)
             if decision is not None:
                 event.stop()
                 self._pick(decision)
@@ -306,6 +322,7 @@ class PermissionBlock(VerticalScroll, can_focus=False):
 
     _LABEL_MAP: dict[str, str] = {
         "allow_once":   "已允许本次操作",
+        "allow_session": "已在本会话允许",
         "always_allow": "已始终允许此工具",
         "deny_once":    "已拒绝本次操作",
         "always_deny":  "已始终拒绝此工具",
@@ -321,10 +338,15 @@ class PermissionBlock(VerticalScroll, can_focus=False):
             super().__init__()
 
     # 初始化审批块，记录工具 ID、名称和参数预览
-    def __init__(self, tool_use_id: str, tool_name: str, param_preview: str) -> None:
+    def __init__(
+        self, tool_use_id: str, tool_name: str, param_preview: str,
+        choices: list[str] | None = None, details: str = "",
+    ) -> None:
         self._tool_use_id = tool_use_id
-        self._tool_name = tool_name
-        self._param_preview = param_preview
+        self._tool_name = _approval_text(tool_name)
+        self._param_preview = _approval_text(param_preview)
+        self.choices = choices
+        self._details = _approval_text(details)
         self._resolved = False
         self._line = Static(self._approval_line("需要确认", f"bold {WARNING}"))
         super().__init__(self._line, classes="log-line pending")
@@ -332,6 +354,8 @@ class PermissionBlock(VerticalScroll, can_focus=False):
     # 把工具名称和审批目标按原文展示，保留窗口标题中的括号和标记。
     def _approval_line(self, heading: str, style: str) -> Text:
         line = Text.assemble((heading, style), ("  " + self._tool_name, "bold"))
+        if self._details and not self._resolved:
+            line.append("\n" + self._details + "\n")
         if self._param_preview:
             line.append("  " + self._param_preview)
         return line
@@ -341,10 +365,12 @@ class PermissionBlock(VerticalScroll, can_focus=False):
         if self._resolved:
             return
         self._resolved = True
-        allowed = decision in ("allow_once", "always_allow")
+        allowed = decision in ("allow_once", "allow_session", "always_allow")
         self.remove_class("pending")
         heading = "✓ " if allowed else "✗ "
         label = self._LABEL_MAP.get(decision, decision)
+        if decision == "always_allow" and self.choices:
+            label = "已在此工作区允许"
         self.scroll_home(force=True, animate=False)
         self._line.update(self._approval_line(heading + label, SUCCESS if allowed else ERROR))
         self.post_message(self.Resolved(self, decision))
@@ -752,25 +778,9 @@ class MiniTuiApp(App[None]):
             return
         try:
             select = self.query_one(PermissionSelect)
-            if select.has_focus:
-                return  # PermissionSelect 有焦点时自行处理，事件不会冒泡到这里
-            key = event.key
-            decision = PermissionSelect._KEY_MAP.get(key)
-            if decision:
-                event.stop()
-                select._pick(decision)
-            elif key in ("up", "k"):
-                event.stop()
-                select._cursor = (select._cursor - 1) % len(PermissionSelect._CHOICES)
-                select.update(select._render_ui())
-            elif key in ("down", "j"):
-                event.stop()
-                select._cursor = (select._cursor + 1) % len(PermissionSelect._CHOICES)
-                select.update(select._render_ui())
-            elif key == "enter":
-                event.stop()
-                select._pick(PermissionSelect._CHOICES[select._cursor][0])
-        except Exception:
+            if not select.has_focus:
+                select.on_key(event)
+        except NoMatches:
             pass
 
     # 退出前尽力关闭当前 session，失败也不阻塞 TUI 退出
@@ -900,7 +910,7 @@ class MiniTuiApp(App[None]):
         uid, block = next(iter(self._pending_permission_blocks.items()))
         block.display = True
         self.screen.add_class("approval")
-        self.mount(PermissionSelect(uid), before="#composer")
+        self.mount(PermissionSelect(uid, block.choices), before="#composer")
 
     # 安全获取输入框，便于组件测试中未挂载时跳过 UI 操作
     def _prompt(self) -> ChatTextArea | None:
@@ -1246,14 +1256,31 @@ class MiniTuiApp(App[None]):
             tool_name = str(event.get("tool_name", ""))
             param_preview = str(event.get("param_preview", ""))
             params = event.get("params") or {}
+            details = []
+            # mini run 共用全局审批通道，标出来自其他会话的请求。
+            if event.get("session_id") and event["session_id"] != self._session_id:
+                details.append(f"其他会话  {event['session_id']}")
+            if event.get("reason"):
+                details.append(f"原因  {event['reason']}")
+            if event.get("scope"):
+                details.append(f"范围  {event['scope']}")
             if tool_name == "bash" and params.get("command"):
                 param_preview = "$ " + str(params["command"])
-            perm_block = PermissionBlock(tool_use_id, tool_name, param_preview)
+                if params.get("cwd"):
+                    details.append(f"目录  {params['cwd']!r}")
+            perm_block = PermissionBlock(
+                tool_use_id, tool_name, param_preview, event.get("choices"), "\n".join(details),
+            )
             perm_block.display = not self._pending_permission_blocks
             self._pending_permission_blocks[tool_use_id] = perm_block
             self._append(perm_block)
             if perm_block.display:
                 self._show_permission()
+
+        elif t == "permission.granted" and event.get("decision") == "model_allow":
+            tool = self._pending_tool_blocks.get(str(event["tool_use_id"]))
+            if tool is not None:
+                tool.mark_model_approved()
 
         elif t in ("permission.granted", "permission.denied"):
             # 超时或其他客户端已处理的请求也共用相同的界面恢复逻辑。

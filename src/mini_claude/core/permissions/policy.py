@@ -89,6 +89,7 @@ class Assessment:
     reason: str = ""
     operation: str = ""  # 空值表示没有可复用的授权范围。
     scope: str = ""
+    requires_user: bool = False
 
 
 # 用真实目标划分创建和覆盖权限，目录授权不包含子目录和已有文件。

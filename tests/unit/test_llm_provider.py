@@ -239,6 +239,14 @@ async def test_tool_use_parsed_from_final_message() -> None:
     assert tc.input == {"path": "README.md"}
 
 
+# 功能：流中未收到停止原因时不能把已显示的审批文字当成完整回复。
+# 设计：模拟在 ALLOW 后中断的事件流，排除将半截文本误判为批准的情况。
+async def test_missing_stop_reason_is_incomplete() -> None:
+    provider, _ = _make_provider(texts=["ALLOW"], stop_reason="")
+    with pytest.raises(ValueError, match="stop_reason"):
+        await _chat(provider)
+
+
 # 功能：验证 stop_reason=end_turn 时不产生任何工具调用
 # 设计：与 test_tool_use_parsed 互补，确认 stop_reason 决策树的另一侧，防止 end_turn 响应被误解析为 tool_use
 async def test_end_turn_produces_no_tool_calls() -> None:

@@ -85,3 +85,26 @@ def test_priority_chain_full(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     cfg = get_config()
 
     assert cfg.port == 8000
+
+
+# 功能：默认由用户审批，允许本机 .env 启用模型审批，系统环境变量可切回人工。
+# 设计：在空目录依次读取三层配置，预先登记变量以便测试结束后还原 dotenv 的写入。
+def test_permission_reviewer_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MINI_PERMISSION_REVIEWER", "user")
+    monkeypatch.delenv("MINI_PERMISSION_REVIEWER")
+    assert get_config().permission.reviewer == "user"
+
+    _write_env(tmp_path / ".env", "MINI_PERMISSION_REVIEWER=auto_review\n")
+    assert get_config().permission.reviewer == "auto_review"
+    monkeypatch.setenv("MINI_PERMISSION_REVIEWER", "user")
+    assert get_config().permission.reviewer == "user"
+
+
+# 功能：非法审批模式阻止启动，并指出需要修改的环境变量。
+# 设计：用拼错的模式名验证配置错误不会静默打开或关闭自动审核。
+def test_invalid_permission_reviewer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MINI_PERMISSION_REVIEWER", "auto")
+    with pytest.raises(SystemExit, match="MINI_PERMISSION_REVIEWER"):
+        get_config()

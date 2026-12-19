@@ -47,6 +47,7 @@ class TraceConfig:
 @dataclass
 class PermissionConfig:
     timeout_s: float = 60.0  # 审批超时秒数；0 表示不超时
+    reviewer: str = "user"  # 仅由本机 .env 或系统环境变量启用模型审批
 
 
 @dataclass
@@ -354,6 +355,12 @@ def _apply_env(config: MiniConfig) -> None:
     trace_payload = os.environ.get("MINI_TRACE_INCLUDE_LLM_PAYLOAD")
     if trace_payload is not None:
         config.trace.include_llm_payload = trace_payload.lower() not in ("0", "false", "no")
+
+    reviewer = os.environ.get("MINI_PERMISSION_REVIEWER")
+    if reviewer is not None:
+        if reviewer not in ("user", "auto_review"):
+            raise SystemExit("Config error: MINI_PERMISSION_REVIEWER must be user or auto_review")
+        config.permission.reviewer = reviewer
 
     perm_timeout = os.environ.get("MINI_PERMISSION_TIMEOUT_S")
     if perm_timeout is not None:

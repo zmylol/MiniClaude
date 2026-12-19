@@ -172,6 +172,15 @@ class AgentLoop:
                     "For browser research, use playwright__browser_* and reuse page snapshots. "
                     "Use read_file and write_file for local material when available."
                 )
+            if (
+                not final_step and self._permission_manager and self._permission_manager.auto_review
+            ):
+                feedback += (
+                    "\n\nProceed directly with routine tools. Ask if user intent is unclear. "
+                    "Prefer write_file for new files and Playwright for public web research. "
+                    "Auto-reviewed shell commands are read-only and offline. Use system tools "
+                    "and workspace paths. Do not retry denied actions through another tool."
+                )
             try:
                 response = await self._provider.chat(
                     messages=request,
