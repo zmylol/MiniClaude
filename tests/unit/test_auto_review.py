@@ -1,5 +1,6 @@
 import asyncio
 import json
+import socket
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -46,6 +47,10 @@ async def _check(
 # 设计：回放轨迹中常见的带目录切换的管道和新建文档，重复调用相同工具验证没有复用模型结果。
 async def test_review_each_action(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("mini_claude.core.permissions.review.reviewed_shell_available", lambda: True)
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", AsyncMock(return_value=[
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0)),
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700:4700::1111", 0, 0, 0)),
+    ]))
     reviewer = AsyncMock()
     reviewer.chat.return_value = LlmResponse("end_turn", text="ALLOW\n")
     manager = PermissionManager(reviewer=reviewer, policy_file=Path("policy.toml"))
@@ -64,6 +69,88 @@ async def test_review_each_action(monkeypatch: pytest.MonkeyPatch) -> None:
         data = json.loads(call["messages"][0]["content"])
         assert data["user_request"] == "整理项目资料" and data["params"] == params
     assert not Path("policy.toml").exists()
+
+
+@pytest.mark.parametrize("host", ["router.home.arpa", "localhost.localdomain", "printer.local"])
+# 功能：本地专用域名直接交给用户，即使解析器会返回公网地址。
+# 设计：模拟通配 DNS，断言不会将内部主机名发给解析器或审核模型。
+async def test_local_names_require_user(host: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    lookup = AsyncMock(return_value=[(socket.AF_INET, 1, 6, "", ("93.184.216.34", 0))])
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+    reviewer = AsyncMock()
+    reviewer.chat.return_value = LlmResponse("end_turn", text="ALLOW")
+    decision, event = await _check(
+        PermissionManager(reviewer=reviewer), "playwright__browser_navigate", {"url": f"http://{host}/"},
+    )
+    assert decision == "deny_once" and event["reason"]
+    lookup.assert_not_called()
+    reviewer.chat.assert_not_called()
+
+
+@pytest.mark.parametrize("addresses", [
+    [], ["127.0.0.1"], ["10.0.1.1"], ["169.254.169.254"], ["100.64.0.1"], ["224.0.0.1"],
+    ["::1"], ["::ffff:192.168.1.1"], ["93.184.216.34", "fd00::1"], socket.gaierror(),
+])
+# 功能：域名解析失败或任一地址非公网时必须转人工。
+# 设计：离线模拟多种 IPv4 和 IPv6 结果，确保普通域名不能只靠外观通过审核。
+async def test_non_public_resolution_requires_user(
+    monkeypatch: pytest.MonkeyPatch, addresses: list[str] | OSError,
+) -> None:
+    lookup = AsyncMock()
+    if isinstance(addresses, OSError):
+        lookup.side_effect = addresses
+    else:
+        lookup.return_value = [
+            (socket.AF_INET6 if ":" in ip else socket.AF_INET, 1, 6, "", (ip, 0)) for ip in addresses
+        ]
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+    reviewer = AsyncMock()
+    reviewer.chat.return_value = LlmResponse("end_turn", text="ALLOW")
+    decision, event = await _check(
+        PermissionManager(reviewer=reviewer), "playwright__browser_navigate", {"url": "https://example.org/"},
+    )
+    assert decision == "deny_once" and event["reason"]
+    reviewer.chat.assert_not_called()
+
+
+# 功能：模型审核期间域名改为指向内网时，原批准不能生效。
+# 设计：同一个主机两次解析的结果不同，验证收到 ALLOW 后的复核。
+async def test_navigation_rechecked_after_review(monkeypatch: pytest.MonkeyPatch) -> None:
+    lookup = AsyncMock(side_effect=[
+        [(socket.AF_INET, 1, 6, "", ("93.184.216.34", 0))],
+        [(socket.AF_INET, 1, 6, "", ("192.168.1.1", 0))],
+    ])
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+    reviewer = AsyncMock()
+    reviewer.chat.return_value = LlmResponse("end_turn", text="ALLOW")
+    decision, event = await _check(
+        PermissionManager(reviewer=reviewer), "playwright__browser_navigate", {"url": "https://example.org/"},
+    )
+    assert decision == "deny_once" and event["reason"]
+    reviewer.chat.assert_awaited_once()
+
+
+# 功能：审核模型吞掉超时取消时，不能继续发起新的 DNS 查询或批准导航。
+# 设计：在首次解析成功后让模型等到截止时间再回复 ALLOW，检查转人工原因和解析次数。
+async def test_expired_review_skips_dns_recheck(monkeypatch: pytest.MonkeyPatch) -> None:
+    lookup = AsyncMock(return_value=[(socket.AF_INET, 1, 6, "", ("93.184.216.34", 0))])
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+    monkeypatch.setattr("mini_claude.core.permissions.review._REVIEW_TIMEOUT", 0.02)
+
+    # 模拟超时后仍返回审批结果的客户端。
+    async def late_reply(**kwargs: Any) -> LlmResponse:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return LlmResponse("end_turn", text="ALLOW")
+
+    reviewer = AsyncMock()
+    reviewer.chat.side_effect = late_reply
+    decision, event = await _check(
+        PermissionManager(reviewer=reviewer), "playwright__browser_navigate", {"url": "https://example.org/"},
+    )
+    assert decision == "deny_once" and "超时" in event["reason"]
+    lookup.assert_awaited_once()
 
 
 # 功能：高风险和无法约束的操作不交给审核模型，明确拒绝和已有授权继续优先。
@@ -164,6 +251,55 @@ async def test_sensitive_target_changed(tmp_path: Path) -> None:
 
     result = await manager.check_and_wait("id", "write_file", {"path": ".env"}, "s", approve)
     assert result == (False, "deny_once")
+
+
+@pytest.mark.parametrize(("tool", "params"), [
+    ("read_file", {"path": "alias"}), ("list_dir", {"path": "alias"}),
+    ("bash", {"command": "cat alias"}),
+])
+# 功能：同一工作区内两个敏感目标之间切换链接也需要重新审批。
+# 设计：在审批卡发出时更换链接，核对展示的真实路径和最终拒绝决定。
+async def test_sensitive_alias_retargeted(tool: str, params: dict[str, str]) -> None:
+    manager = PermissionManager(reviewer=AsyncMock())
+    first, second = Path(".env.development"), Path(".env.production")
+    for path in (first, second):
+        if tool == "list_dir":
+            path.mkdir()
+        else:
+            path.touch()
+    link = Path("alias")
+    link.symlink_to(first)
+    shown = []
+
+    # 只改变链接目标，路径名和敏感级别保持不变。
+    async def approve(event: dict[str, Any]) -> None:
+        shown.append(event["scope"])
+        link.unlink()
+        link.symlink_to(second)
+        manager.respond("id", "allow_once")
+
+    result = await manager.check_and_wait("id", tool, params, "s", approve)
+    assert result == (False, "deny_once")
+    assert str(first.resolve()) in shown[0]
+
+
+@pytest.mark.parametrize("params", [
+    {"cwd": ".git", "command": "ls"}, {"cwd": "alias", "command": "ls"},
+    {"command": "cd alias && pwd"}, {"cwd": ".git", "command": "ls | head"},
+])
+# 功能：敏感工作目录无论是否带路径参数都要逐次审批。
+# 设计：同时覆盖目录别名、切换目录和复合命令，旧版只读授权也不能跳过人工确认。
+async def test_sensitive_bash_directory(params: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mini_claude.core.permissions.review.reviewed_shell_available", lambda: True)
+    Path(".git").mkdir()
+    Path("alias").symlink_to(".git")
+    Path("policy.toml").write_text('[always]\nbash = "allow"\n')
+    reviewer = AsyncMock()
+    reviewer.chat.return_value = LlmResponse("end_turn", text="ALLOW")
+    manager = PermissionManager(reviewer=reviewer, policy_file=Path("policy.toml"))
+    decision, event = await _check(manager, "bash", params)
+    assert decision == "deny_once" and event["choices"] == ["allow_once", "deny_once"]
+    reviewer.chat.assert_not_called()
 
 
 # 功能：已关闭会话中迟到的后台调用不能复用旧任务的用户授权。

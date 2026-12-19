@@ -18,7 +18,7 @@ from mini_claude.core.permissions.policy import (
     assess,
     param_preview,
 )
-from mini_claude.core.permissions.review import review, sensitive_access
+from mini_claude.core.permissions.review import one_shot_task, review, sensitive_scope
 from mini_claude.core.permissions.storage import Grant, load_permissions, save_policy_file
 
 logger = logging.getLogger(__name__)
@@ -69,15 +69,19 @@ class PermissionManager:
     def assessment(
         self, tool_name: str, params: dict[str, Any], session_id: str = "",
     ) -> Assessment:
-        if session_id in self._closed_sessions or self._always.get(tool_name) == "deny":
+        parent = one_shot_task.get()
+        if (
+            session_id in self._closed_sessions or self._always.get(tool_name) == "deny"
+            or (parent is not None and parent.cancelling())
+        ):
             return Assessment(PermissionDecision.DENY)
         access = assess(tool_name, params, self._policies.get(tool_name))
-        if (
-            self._reviewer is not None and access.decision != PermissionDecision.DENY
-            and sensitive_access(tool_name, params, access)
-        ):
+        if self._reviewer is None or access.decision == PermissionDecision.DENY:
+            return access
+        scope = sensitive_scope(tool_name, params, access)
+        if scope is not None:
             return replace(
-                access, decision=PermissionDecision.ASK, requires_user=True,
+                access, decision=PermissionDecision.ASK, requires_user=True, scope=scope,
                 reason="涉及敏感文件或凭据" + (f"，{access.reason}" if access.reason else ""),
             )
         return access

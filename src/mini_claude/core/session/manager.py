@@ -16,7 +16,7 @@ from mini_claude.core.bus.events import (
     SkillInvokedEvent,
 )
 from mini_claude.core.events.bus import EventBus
-from mini_claude.core.permissions.review import user_request
+from mini_claude.core.permissions.review import one_shot_task, user_request
 from mini_claude.core.runs import new_run_id
 from mini_claude.core.session.model import Session, SessionMode
 from mini_claude.core.session.store import SessionStore
@@ -123,6 +123,9 @@ class SessionManager:
 
             runner = self._runner_factory()
             token = user_request.set(content)
+            owner = one_shot_task.set(
+                asyncio.current_task() if session.mode == "one_shot" else None
+            )
             try:
                 await runner.run_and_capture(
                     goal,
@@ -133,13 +136,14 @@ class SessionManager:
                     tool_whitelist=tool_whitelist,
                 )
             finally:
+                one_shot_task.reset(owner)
                 user_request.reset(token)
+                # 后台子任务已继承本轮请求，父任务取消时也要撤销权限。
+                if session.mode == "one_shot":
+                    await self._close_locked(session)
 
-            session.updated_at = _now()
-            if session.mode == "one_shot":
-                session.status = "closed"
-                await self._bus.publish(SessionClosedEvent(session_id=sid, ts=session.updated_at))
-            else:
+            if session.mode == "chat":
+                session.updated_at = _now()
                 session.status = "waiting_for_input"
                 await self._bus.publish(
                     SessionWaitingForInputEvent(
@@ -148,8 +152,19 @@ class SessionManager:
                         ts=session.updated_at,
                     )
                 )
-            self._store.write_meta(session)
+                self._store.write_meta(session)
             return run_id
+
+    # 持有会话锁时关闭会话，写入失败也要通知权限管理器。
+    async def _close_locked(self, session: Session) -> None:
+        session.status = "closed"
+        session.updated_at = _now()
+        try:
+            self._store.write_meta(session)
+        finally:
+            await self._bus.publish(
+                SessionClosedEvent(session_id=session.id, ts=session.updated_at)
+            )
 
     # 关闭指定 session 并更新 meta.json
     async def close(self, sid: str) -> None:
@@ -158,10 +173,7 @@ class SessionManager:
         if lock.locked():
             raise HandlerError(SESSION_BUSY, "session busy")
         async with lock:
-            session.status = "closed"
-            session.updated_at = _now()
-            self._store.write_meta(session)
-            await self._bus.publish(SessionClosedEvent(session_id=sid, ts=session.updated_at))
+            await self._close_locked(session)
 
     # 手动压缩指定 session 的 thread，将摘要持久化写入 thread.jsonl
     async def compact(self, sid: str, focus: str = "") -> Any:
