@@ -63,7 +63,7 @@ class McpServerConfig:
     transport: str = "stdio"       # "stdio" | "tcp"
     command: str = ""              # stdio 专用：可执行文件路径
     args: list[str] = field(default_factory=list)
-    env: dict[str, str] = field(default_factory=dict)
+    env: dict[str, str] = field(default_factory=dict, repr=False)
     host: str = "localhost"        # tcp 专用
     port: int = 3000               # tcp 专用
     allowed_tools: list[str] | None = None

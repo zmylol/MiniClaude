@@ -4,6 +4,7 @@ import asyncio
 import logging
 import shutil
 import sys
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -94,6 +95,7 @@ class AgentRunner:
         child_runs_dir: Path | None = None,
         session_id: str = "",
         tool_whitelist: list[str] | None = None,
+        resources: AsyncExitStack | None = None,
     ) -> ToolRegistry:
         allowed: set[str] | None = set(tool_whitelist) if tool_whitelist else None
 
@@ -138,7 +140,7 @@ class AgentRunner:
             if _ok("agent_result"):
                 registry.register(AgentResultTool(self._task_registry))
         if self._mcp_manager is not None:
-            for mcp_tool in self._mcp_manager.get_tools():
+            for mcp_tool in self._mcp_manager.get_tools(resources):
                 if _ok(mcp_tool.name):
                     registry.register(mcp_tool)
         return registry
@@ -210,6 +212,7 @@ class AgentRunner:
                     else self._runs_dir
                 )
                 progress = ProgressReporter(context, provider, bus)
+                resources = AsyncExitStack()
                 registry = self._build_registry(
                     task_manager,
                     session=session,
@@ -221,6 +224,7 @@ class AgentRunner:
                     child_runs_dir=child_runs_dir,
                     session_id=session_id_str,
                     tool_whitelist=tool_whitelist,
+                    resources=resources,
                 )
                 session_dir = (
                     store.session_dir(session.id)
@@ -239,10 +243,9 @@ class AgentRunner:
                     compact_threshold=self._config.compaction.auto_threshold,
                     session_id=session_id_str,
                 )
-                try:
+                async with resources:
+                    resources.push_async_callback(progress.close)
                     await loop.run(context)
-                finally:
-                    await progress.close()
             except asyncio.CancelledError:
                 cancelled = True
                 if not context.is_done():

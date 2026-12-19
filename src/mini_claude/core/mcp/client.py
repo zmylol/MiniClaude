@@ -88,7 +88,11 @@ class McpClient:
         self._transport = "stdio"
         # 后台持续读取 stderr，防止管道缓冲区满导致子进程阻塞
         self._stderr_task = asyncio.create_task(self._drain_stderr())
-        await self._initialize()
+        try:
+            await self._initialize()
+        except (Exception, asyncio.CancelledError):
+            await self.close()
+            raise
 
     # 通过 TCP 连接到 MCP server 并完成 initialize 握手
     async def connect_tcp(self, host: str, port: int) -> None:
@@ -183,14 +187,24 @@ class McpClient:
                 pass
             self._stderr_task = None
         if self._transport == "stdio" and self._proc is not None:
+            proc, self._proc = self._proc, None
+            # 先让 npx 下的 Playwright 收到 EOF，主动断开扩展以便关组。
+            if proc.stdin is not None:
+                proc.stdin.close()
             try:
-                self._proc.terminate()
-                await asyncio.wait_for(self._proc.wait(), timeout=5.0)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except TimeoutError:
+                # 后代进程可能仍持有管道，强制终止后也要限制等待时间。
+                for stop in (proc.terminate, proc.kill):
+                    try:
+                        stop()
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                        return
+                    except ProcessLookupError:
+                        return
+                    except TimeoutError:
+                        continue
+                log.warning("mcp: timeout closing process %s", proc.pid)
         elif self._transport == "tcp":
             writer = getattr(self, "_tcp_writer", None)
             if writer is not None:

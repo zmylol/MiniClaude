@@ -72,19 +72,23 @@ Bash 退出码非零时，工具返回 `command_failed` 和退出码。超时、
 
 ### 使用 Playwright 操作网页
 
-1. 在 Chrome 默认个人资料里安装微软的 [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)（后台模式需要 0.5.0 或更高版本）。
-2. 在项目根目录启动 `mini-core`。`.mini/config.toml` 通过 `npx` 启动固定版本的
-   [Playwright MCP](https://github.com/microsoft/playwright-mcp)。首次启动可能需要联网下载依赖。
-   日志中出现 `server 'playwright' connected` 表示已发现工具。第一次使用工具时才会连接 Chrome。
-3. 首次在 TUI 输入“用 `playwright__browser_tabs` 的 `list` 操作列出 MiniClaude 标签页”。批准工具调用后，Chrome 会显示连接页。
-   在 90 秒内滑到连接页底部，保持已有标签页未选中，点击 `Allow`。扩展会为橙色的 `MiniClaude` 标签页组新建空白页。
-   如果要操作现有页面，只选择愿意交给它的标签页。首次连接超时可再次列出标签页。
-4. 连接后试试“打开 https://example.com 并告诉我页面主标题”。如果导航、点击或输入超时，先检查页面是否已变化，避免重复操作。
+项目通过 `npx` 启动固定版本的 [Playwright MCP](https://github.com/microsoft/playwright-mcp)。
+首次启动可能需要联网下载依赖。未配置令牌时，每轮按需启动独立的无头 Chrome，
+不会弹出连接授权页，也不会使用个人资料的登录状态或显示标签组。
 
-连接页可能切到前台。连接后 `--background` 让浏览器在后台操作，标签页仍然可见。
-可以把标签页拖入或移出组，点击扩展图标管理或断开连接，详见[扩展说明](https://github.com/microsoft/playwright/tree/main/packages/extension#readme)。
-断开后标签页保留。浏览器复用当前个人资料的登录状态，同一守护进程的会话共享这组标签页。
-浏览器工具默认申请授权，页面文字和输入参数会进入会话历史与事件日志，避免输入密码或验证码。
+要使用当前 Chrome 的登录状态并免点 `Allow`，在本机设置一次即可。
+
+1. 在默认个人资料里安装或更新微软的 [Playwright Extension](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm)。
+   自动关组需要高于 0.6.0 的版本。保持 Chrome 运行，158.0.8127.2 及以上版本支持在后台连接。
+2. 点击扩展图标，在 **Manage clients** 复制令牌，在项目根目录的本机 `.env` 中填写
+   `PLAYWRIGHT_MCP_EXTENSION_TOKEN=实际令牌`。不要发到聊天中或提交到仓库。
+3. 重启 `mini-core` 和 `mini-tui`，输入“打开 https://example.com 并告诉我页面主标题”。
+   首次获准的浏览器操作会自动创建橙色 `miniclaude` 标签组，从空白页开始，不接管同名旧组。
+
+每条用户消息对应一轮任务。并发任务各有独立的组。任务完成、失败或取消时，扩展会关闭该组的页面。
+**手动拖进组的页面也会被关闭**，想保留的页面请提前拖出。详见[扩展的标签组和授权说明](https://github.com/microsoft/playwright/blob/main/packages/extension/README.md#tab-groups)。
+令牌失效时，在同一 Chrome 个人资料中重新复制并更新，重启 `mini-core`。
+扩展令牌只负责浏览器连接，工具仍按 MiniClaude 的审批策略执行。页面文字和输入参数会进入会话历史与事件日志，避免输入密码或验证码。
 `allowed_tools` 列出启用的工具原名，未配置时注册全部，空列表禁用全部。
 
 当前固定版本通过内部选项 `--snapshot-mode explicit` 在操作结果里直接返回页面快照。

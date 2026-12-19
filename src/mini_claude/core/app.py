@@ -5,6 +5,7 @@ import datetime
 import fnmatch
 import json
 import logging
+import os
 import signal
 import time
 from datetime import UTC
@@ -210,6 +211,12 @@ class CoreApp:
     async def run(self) -> None:
         self._start_time = time.monotonic()
         self._config = get_config()
+        # 扩展令牌只交给 Playwright，避免其他工具和 Shell 子进程继承。
+        key = "PLAYWRIGHT_MCP_EXTENSION_TOKEN"
+        token = os.environ.pop(key, "")
+        for server_config in self._config.mcp.servers:
+            if server_config.name == "playwright" and "--extension" in server_config.args:
+                server_config.env.setdefault(key, token)
         setup_logging(self._config)
 
         if self._config.trace.enabled:
