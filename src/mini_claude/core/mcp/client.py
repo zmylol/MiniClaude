@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+from contextlib import suppress
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
@@ -178,33 +179,37 @@ class McpClient:
 
     # 关闭连接并终止 stdio 子进程
     async def close(self) -> None:
-        # 先取消 stderr 读取任务
-        if self._stderr_task is not None:
-            self._stderr_task.cancel()
-            try:
-                await self._stderr_task
-            except asyncio.CancelledError:
-                pass
-            self._stderr_task = None
         if self._transport == "stdio" and self._proc is not None:
-            proc, self._proc = self._proc, None
+            proc = self._proc
             # 先让 npx 下的 Playwright 收到 EOF，主动断开扩展以便关组。
             if proc.stdin is not None:
                 proc.stdin.close()
             try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except TimeoutError:
                 # 后代进程可能仍持有管道，强制终止后也要限制等待时间。
-                for stop in (proc.terminate, proc.kill):
+                for stop, timeout in ((None, 3.0), (proc.terminate, 1.0), (proc.kill, 1.0)):
+                    if stop is not None:
+                        with suppress(ProcessLookupError):
+                            stop()
                     try:
-                        stop()
-                        await asyncio.wait_for(proc.wait(), timeout=1.0)
-                        return
-                    except ProcessLookupError:
+                        await asyncio.wait_for(proc.wait(), timeout=timeout)
                         return
                     except TimeoutError:
                         continue
                 log.warning("mcp: timeout closing process %s", proc.pid)
+            except asyncio.CancelledError:
+                # 取消可能发生在任一等待阶段，先回收子进程再传播取消。
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                raise
+            finally:
+                if proc.returncode is not None:
+                    self._proc = None
+                if self._stderr_task is not None:
+                    self._stderr_task.cancel()
+                    await asyncio.gather(self._stderr_task, return_exceptions=True)
+                    self._stderr_task = None
         elif self._transport == "tcp":
             writer = getattr(self, "_tcp_writer", None)
             if writer is not None:

@@ -26,6 +26,7 @@ def playwright_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> McpSer
     for key in tuple(os.environ):
         if key.startswith("PLAYWRIGHT_MCP_"):
             monkeypatch.delenv(key)
+    monkeypatch.setenv("PLAYWRIGHT_MCP_USER_DATA_DIR", str(tmp_path / "old-profile"))
     return next(s for s in get_config().mcp.servers if s.name == "playwright")
 
 
@@ -53,6 +54,7 @@ async def test_background_tab_group(
     args = spawn.call_args.args
     env = spawn.call_args.kwargs["env"]
     assert env["ANTHROPIC_API_KEY"] == ""
+    assert not env.get("PLAYWRIGHT_MCP_USER_DATA_DIR")
     assert "--resume-session" not in args and env["PLAYWRIGHT_MCP_RESUME_SESSION"] == "0"
     assert not any(env.get(f"PLAYWRIGHT_MCP_{key}") for key in ("CDP_ENDPOINT", "CDP_HEADERS", "CONFIG"))
     extension = {"--extension", "--background", "--close-tabs-on-disconnect"}

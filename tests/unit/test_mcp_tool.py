@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import sys
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
@@ -50,6 +51,29 @@ async def test_mcp_allowed_tools(
     await manager.start_all(get_config().mcp.servers)
     connect.assert_awaited_once()
     assert [t.name for t in manager.get_tools()] == [f"web__{name}" for name in expected]
+
+
+# 功能：关闭 stdio 服务期间取消任务，仍须回收子进程并向调用方传播取消。
+# 设计：真实子进程在收到 EOF 后回信并保持运行，确保取消发生在等待进程退出时。
+async def test_cancel_during_mcp_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = McpClient()
+    monkeypatch.setattr(client, "_initialize", AsyncMock())
+    script = "import sys,time; sys.stdin.read(); print('EOF', flush=True); time.sleep(30)"
+    await client.connect_stdio(sys.executable, ["-c", script])
+    proc = client._proc
+    assert proc is not None and proc.stdout is not None
+    closing = asyncio.create_task(client.close())
+    try:
+        assert await asyncio.wait_for(proc.stdout.readline(), 2) == b"EOF\n"
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert proc.returncode is not None and client._proc is None
+        await client.close()
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
 
 
 @pytest.mark.parametrize(("tool_name", "expected"), [("browser_tabs", 115), ("read_file", 30)])

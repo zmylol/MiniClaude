@@ -20,11 +20,13 @@ log = logging.getLogger(__name__)
 def _browser_config(cfg: McpServerConfig) -> McpServerConfig:
     key = "PLAYWRIGHT_MCP_EXTENSION_TOKEN"
     token = cfg.env.get(key, os.getenv(key, "")).strip()
+    # 隔离模式不兼容用户资料目录，使用自定义配置时也不能继承其他客户端的目录。
+    env = {"PLAYWRIGHT_MCP_USER_DATA_DIR": "", **cfg.env, key: token}
     if token:
-        return replace(cfg, env={**cfg.env, key: token})
+        return replace(cfg, env=env)
     extension = {"--extension", "--background", "--close-tabs-on-disconnect"}
     args = [arg for arg in cfg.args if arg not in extension]
-    return replace(cfg, args=[*args, "--isolated", "--headless"])
+    return replace(cfg, args=[*args, "--isolated", "--headless"], env=env)
 
 
 class _RunBrowser(McpClient):
