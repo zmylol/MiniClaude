@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from mini_claude.core.bus.events import (
     LlmTokenEvent,
+    PermissionDeniedEvent,
     PermissionGrantedEvent,
     PermissionRequestedEvent,
     RunProgressEvent,
@@ -18,6 +19,7 @@ from mini_claude.core.bus.events import (
 from mini_claude.core.config import MiniConfig
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
+from mini_claude.core.permissions.manager import PermissionManager
 from mini_claude.core.runner import AgentRunner
 from mini_claude.core.session.model import Session
 from mini_claude.core.session.store import SessionStore
@@ -427,6 +429,74 @@ async def test_progress_resumes_after_approval(tmp_path: Path, monkeypatch: pyte
     async with asyncio.timeout(1):
         result = await runner.run_and_capture("检查", run_id="r")
     assert result.status == "success" and provider.chat.await_count == 3
+
+
+@pytest.mark.parametrize(("nested", "background_at", "decision"), [
+    (False, None, "allow_once"), (True, None, "deny_once"), (True, None, "timeout"),
+    (False, "检查", "deny_once"), (True, "检查", "deny_once"), (True, "转交", "deny_once"),
+])
+# 功能：前台子任务等待审批时暂停主任务汇报，批准、拒绝或超时后恢复，后台分支不影响计时。
+# 设计：真实派生子任务并挂起写入审批，记录等待期间的模型请求，审批后让子任务等到下一次汇报才返回。
+async def test_progress_during_subagent_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool,
+    background_at: str | None, decision: str,
+) -> None:
+    monkeypatch.setattr("mini_claude.core.progress._REPORT_SECONDS", 0.01)
+    permissions = PermissionManager(timeout_s=0.04)
+    reported = asyncio.Event()
+    child_done = asyncio.Event()
+    during_wait: list[bool] = []
+
+    # 放行派生请求，并让写入审批跨过多个汇报周期。
+    async def receive(event: BaseModel) -> None:
+        if isinstance(event, PermissionRequestedEvent):
+            if event.tool_name == "spawn_agent":
+                permissions.respond(event.tool_use_id, "allow_once")
+                return
+            reported.clear()
+            if decision != "timeout":
+                if background_at is None:
+                    await asyncio.sleep(0.04)
+                else:
+                    await reported.wait()
+                permissions.respond(event.tool_use_id, decision)
+        elif isinstance(event, (PermissionGrantedEvent, PermissionDeniedEvent)) and event.tool_use_id == "write":
+            during_wait.append(reported.is_set())
+            reported.clear()
+
+    # 在后台分支完成前保留主任务，确保前后台均有同样的汇报机会。
+    async def reply(*, messages: list[dict[str, Any]], run_id: str, step: int, **_: Any) -> LlmResponse:
+        goal = messages[0]["content"]
+        if run_id == "r:progress":
+            reported.set()
+        elif step == 1:
+            if goal == "写入":
+                tool = ToolCallBlock("write", "write_file", {
+                    "path": str(tmp_path / "result"), "content": "ok",
+                })
+            else:
+                tool = ToolCallBlock(run_id, "spawn_agent", {
+                    "description": "检查", "prompt": "转交" if nested and run_id == "r" else "写入",
+                    "run_in_background": goal == background_at,
+                })
+            return LlmResponse(stop_reason="tool_use", tool_calls=[tool])
+        elif goal == "写入":
+            await reported.wait()
+            child_done.set()
+        elif run_id == "r":
+            await child_done.wait()
+        return LlmResponse(stop_reason="end_turn", text="完成")
+
+    provider = AsyncMock()
+    provider.chat.side_effect = reply
+    runner = AgentRunner(
+        _config(), provider=provider, permission_manager=permissions,
+        runs_dir=tmp_path, extra_handlers=[receive],
+    )
+    async with asyncio.timeout(2):
+        result = await runner.run_and_capture("检查", run_id="r")
+    assert result.status == "success"
+    assert during_wait == [background_at is not None]
 
 
 # 功能：验证 session run 中注册了 note_save，工具调用会写入 notes.md

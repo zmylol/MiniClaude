@@ -90,6 +90,7 @@ class AgentRunner:
         run_id: str | None = None,
         provider: LLMProvider | None = None,
         bus: EventBus | None = None,
+        foreground_observer: EventHandler | None = None,
         child_runs_dir: Path | None = None,
         session_id: str = "",
         tool_whitelist: list[str] | None = None,
@@ -124,6 +125,7 @@ class AgentRunner:
                     SpawnAgentTool(
                         provider=provider,
                         parent_bus=bus,
+                        foreground_observer=foreground_observer,
                         parent_run_id=run_id,
                         permission_manager=self._permission_manager,
                         max_steps=self._config.agent.max_steps,
@@ -207,6 +209,7 @@ class AgentRunner:
                     if session is not None and store is not None
                     else self._runs_dir
                 )
+                progress = ProgressReporter(context, provider, bus)
                 registry = self._build_registry(
                     task_manager,
                     session=session,
@@ -214,6 +217,7 @@ class AgentRunner:
                     run_id=run_id,
                     provider=provider,
                     bus=bus,
+                    foreground_observer=progress.observe_permission,
                     child_runs_dir=child_runs_dir,
                     session_id=session_id_str,
                     tool_whitelist=tool_whitelist,
@@ -224,8 +228,7 @@ class AgentRunner:
                     else run_path
                 )
                 compactor = Compactor(bus, session_dir, session_id_str)
-                # 仅订阅本次主循环，子任务和其他会话的输出不改变汇报计时。
-                progress = ProgressReporter(context, provider, bus)
+                # 只订阅本次主循环，前台子任务由派生工具单独通知。
                 loop_bus = EventBus()
                 loop_bus.subscribe(progress.observe)
                 loop_bus.subscribe(bus.publish)

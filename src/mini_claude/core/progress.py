@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from mini_claude.core.bus.events import (
     LlmTokenEvent,
+    PermissionDeniedEvent,
     PermissionGrantedEvent,
     PermissionRequestedEvent,
     RunProgressEvent,
@@ -44,7 +45,15 @@ class ProgressReporter:
         self._timer: asyncio.TimerHandle | None = None
         self._task: asyncio.Task[None] | None = None
 
-    # 只观察主流程的事件；主模型开口、等待审批或进入收尾轮时撤销迟到的汇报。
+    # 主任务及其同步等待的子任务在审批期间暂停汇报，拒绝和超时也恢复计时。
+    async def observe_permission(self, event: BaseModel) -> None:
+        if isinstance(event, PermissionRequestedEvent):
+            self._cancel()
+        elif isinstance(event, (PermissionGrantedEvent, PermissionDeniedEvent)):
+            if self._timer is None:
+                self._schedule()
+
+    # 只根据主任务的步骤、正文和工具状态生成汇报。
     async def observe(self, event: BaseModel) -> None:
         if getattr(event, "run_id", None) != self._run_id:
             return
@@ -60,13 +69,11 @@ class ProgressReporter:
             self._tools.clear()
             self._cancel()
             return
-        elif isinstance(event, PermissionRequestedEvent):
-            self._cancel()
-            return
         elif isinstance(event, (ToolCallStartedEvent, ToolCallFinishedEvent, ToolCallFailedEvent)):
             status = event.type.removeprefix("tool.call_")
             self._tools[event.tool_use_id] = f"{event.tool_name[:64]} {status}"
-        elif not isinstance(event, PermissionGrantedEvent):
+        else:
+            await self.observe_permission(event)
             return
         if self._timer is None:
             self._schedule()

@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 from mini_claude.core.agents.loader import AgentProfile, AgentProfileLoader
 from mini_claude.core.bus.events import SubagentFinishedEvent, SubagentStartedEvent
 from mini_claude.core.context import ExecutionContext
-from mini_claude.core.events.bus import EventBus
+from mini_claude.core.events.bus import EventBus, EventHandler
 from mini_claude.core.events.writer import EventWriter
 from mini_claude.core.loop import AgentLoop
 from mini_claude.core.runs import new_run_id
@@ -104,9 +104,11 @@ class SpawnAgentTool(BaseTool):
         runs_dir: Path,
         session_id: str,
         depth: int = 0,
+        foreground_observer: EventHandler | None = None,
     ) -> None:
         self._provider = provider
         self._parent_bus = parent_bus
+        self._foreground_observer = foreground_observer
         self._parent_run_id = parent_run_id
         self._permission_manager = permission_manager
         self._max_steps = max_steps
@@ -139,14 +141,17 @@ class SpawnAgentTool(BaseTool):
         )
 
         child_bus = EventBus()
+        observer = None if p.run_in_background else self._foreground_observer
 
-        # 将子 bus 所有事件桥接到父 bus，TUI 据此渲染嵌套进度
-        async def _bridge(event: BaseModel) -> None:
-            await self._parent_bus.publish(event)
+        # 只通知直接子任务的事件，避免嵌套的后台任务通过父总线影响主任务。
+        async def _observe(event: BaseModel) -> None:
+            if observer is not None and getattr(event, "run_id", None) == child_run_id:
+                await observer(event)
 
-        child_bus.subscribe(_bridge)
+        child_bus.subscribe(_observe)
+        child_bus.subscribe(self._parent_bus.publish)
 
-        child_registry = self._build_child_registry(child_bus, child_run_id, profile)
+        child_registry = self._build_child_registry(child_bus, child_run_id, profile, observer)
         child_loop = AgentLoop(
             self._provider,
             child_registry,
@@ -223,6 +228,7 @@ class SpawnAgentTool(BaseTool):
         child_bus: EventBus,
         child_run_id: str,
         profile: AgentProfile | None,
+        foreground_observer: EventHandler | None,
     ) -> ToolRegistry:
         from mini_claude.core.task.manager import TaskManager
 
@@ -258,6 +264,7 @@ class SpawnAgentTool(BaseTool):
             nested = SpawnAgentTool(
                 provider=self._provider,
                 parent_bus=child_bus,
+                foreground_observer=foreground_observer,
                 parent_run_id=child_run_id,
                 permission_manager=self._permission_manager,
                 max_steps=self._max_steps,
