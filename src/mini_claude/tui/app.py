@@ -236,6 +236,7 @@ class PermissionSelect(Static):
         self._keys = {k: d for d in self._choices for k in self._OPTIONS[d][1]}
         self._legacy = not choices
         self._cursor = 0
+        self.waiting = False
 
     # 挂载后立即交给键盘操作。
     def on_mount(self) -> None:
@@ -286,6 +287,8 @@ class PermissionSelect(Static):
     # 方向键导航；快捷键直接选择；enter 确认光标位置
     def on_key(self, event: events.Key) -> None:
         log.debug("PermissionSelect.on_key  key=%r  char=%r", event.key, event.character)
+        if self.waiting:
+            return
         key = event.key
         if key in ("pageup", "pagedown"):
             event.stop()
@@ -314,6 +317,8 @@ class PermissionSelect(Static):
     # 发布决策消息，由宿主 App 负责 IPC 回复和控件清理
     def _pick(self, decision: str) -> None:
         log.debug("PermissionSelect._pick  decision=%s", decision)
+        self.waiting = True
+        self.update("等待核心确认…")
         self.post_message(self.Decided(self, self._tool_use_id, decision))
 
 
@@ -327,6 +332,7 @@ class PermissionBlock(VerticalScroll, can_focus=False):
         "deny_once":    "已拒绝本次操作",
         "always_deny":  "已始终拒绝此工具",
         "timeout":      "审批超时",
+        "cancelled":    "审批已取消",
     }
     LABEL_MAP = _LABEL_MAP
 
@@ -340,16 +346,23 @@ class PermissionBlock(VerticalScroll, can_focus=False):
     # 初始化审批块，记录工具 ID、名称和参数预览
     def __init__(
         self, tool_use_id: str, tool_name: str, param_preview: str,
-        choices: list[str] | None = None, details: str = "",
+        choices: list[str] | None = None, details: str = "", *, external: bool = False,
     ) -> None:
         self._tool_use_id = tool_use_id
         self._tool_name = _approval_text(tool_name)
         self._param_preview = _approval_text(param_preview)
         self.choices = choices
+        self.external = external
         self._details = _approval_text(details)
         self._resolved = False
-        self._line = Static(self._approval_line("需要确认", f"bold {WARNING}"))
+        self._line = Static()
         super().__init__(self._line, classes="log-line pending")
+
+    # 保留聊天焦点时，只显示进入审批的提示，不启用单键授权。
+    def show_request(self, active: bool) -> None:
+        self.display = True
+        heading = "需要确认" if active else "Ctrl+G 处理审批"
+        self._line.update(self._approval_line(heading, f"bold {WARNING}"))
 
     # 把工具名称和审批目标按原文展示，保留窗口标题中的括号和标记。
     def _approval_line(self, heading: str, style: str) -> Text:
@@ -582,6 +595,7 @@ class MiniTuiApp(App[None]):
     BINDINGS = [
         Binding("ctrl+q", "quit", "退出"),
         Binding("ctrl+o", "details", "执行详情", priority=True),
+        Binding("ctrl+g", "approval", "处理审批", priority=True),
     ]
     CSS = """
     Screen { background: #171717; color: #E5E5E5; }
@@ -774,7 +788,7 @@ class MiniTuiApp(App[None]):
     # 记录按键焦点；当 PermissionSelect 失去焦点后作为兜底处理权限快捷键
     def on_key(self, event: events.Key) -> None:
         log.debug("App.on_key  key=%r  focused=%r", event.key, self.focused)
-        if not self._pending_permission_blocks:
+        if not self.screen.has_class("approval"):
             return
         try:
             select = self.query_one(PermissionSelect)
@@ -850,18 +864,21 @@ class MiniTuiApp(App[None]):
             self._update_header("ready")
             self._append(Static(Text(f"发送失败  {e}", ERROR), classes="log-line"))
 
-    # 处理键盘审批；超时或另一客户端已经处理的请求不再发送。
+    # 回复 RPC 只提交选择，最终结果由核心的批准或拒绝事件更新。
     async def on_permission_select_decided(self, msg: PermissionSelect.Decided) -> None:
         if msg.tool_use_id not in self._pending_permission_blocks:
             return
-        self._finish_permission(msg.tool_use_id, msg.decision)
-        if self._client is not None:
-            try:
-                await self._client.send_command(
-                    "permission.respond",
-                    {"tool_use_id": msg.tool_use_id, "decision": msg.decision},
-                )
-            except (IpcError, RuntimeError, OSError) as e:
+        try:
+            if self._client is None:
+                raise RuntimeError("连接已断开")
+            await self._client.send_command(
+                "permission.respond",
+                {"tool_use_id": msg.tool_use_id, "decision": msg.decision},
+            )
+        except (IpcError, RuntimeError, OSError) as e:
+            if msg.tool_use_id in self._pending_permission_blocks:
+                msg.widget.waiting = False
+                msg.widget.update(msg.widget._render_ui())
                 self._append(Static(Text(f"审批发送失败  {e}", ERROR), classes="log-line"))
 
     # 并发请求依次展示，只有当前请求结束时才切换键盘焦点。
@@ -875,10 +892,10 @@ class MiniTuiApp(App[None]):
         if not active:
             return
         self.query(PermissionSelect).remove()
+        self.screen.remove_class("approval")
         if self._pending_permission_blocks:
             self._show_permission()
         else:
-            self.screen.remove_class("approval")
             prompt = self._prompt()
             if prompt is not None and not prompt.disabled:
                 prompt.focus()
@@ -905,12 +922,23 @@ class MiniTuiApp(App[None]):
             if log_view.is_vertical_scroll_end:
                 log_view.scroll_end(animate=False)
 
-    # 审批选项替换输入区，始终紧邻固定在日志底部的请求。
-    def _show_permission(self) -> None:
+    # 聊天可编辑或请求来自其他会话时，等待用户主动切换到审批。
+    def _show_permission(self, *, activate: bool = False) -> None:
         uid, block = next(iter(self._pending_permission_blocks.items()))
-        block.display = True
+        prompt = self._prompt()
+        if not activate and (block.external or (prompt is not None and not prompt.disabled)):
+            block.show_request(False)
+            if prompt is not None and not prompt.disabled:
+                prompt.focus()
+            return
+        block.show_request(True)
         self.screen.add_class("approval")
         self.mount(PermissionSelect(uid, block.choices), before="#composer")
+
+    # 只有队首请求可以接受键盘操作，重复切换不挂载第二组选项。
+    def action_approval(self) -> None:
+        if self._pending_permission_blocks and not self.screen.has_class("approval"):
+            self._show_permission(activate=True)
 
     # 安全获取输入框，便于组件测试中未挂载时跳过 UI 操作
     def _prompt(self) -> ChatTextArea | None:
@@ -990,7 +1018,7 @@ class MiniTuiApp(App[None]):
         prompt.disabled = state != "ready"
         if hasattr(prompt, "placeholder"):
             prompt.placeholder = "  " + hint
-        if not prompt.disabled and not self._pending_permission_blocks:
+        if not prompt.disabled and not self.screen.has_class("approval"):
             prompt.focus()
         self.query_one("#state", Label).update(Text.assemble(("   ● ", color), label))
         self.query_one("#connection", Static).update(Text(
@@ -1258,7 +1286,8 @@ class MiniTuiApp(App[None]):
             params = event.get("params") or {}
             details = []
             # mini run 共用全局审批通道，标出来自其他会话的请求。
-            if event.get("session_id") and event["session_id"] != self._session_id:
+            external = bool(event.get("session_id") and event["session_id"] != self._session_id)
+            if external:
                 details.append(f"其他会话  {event['session_id']}")
             if event.get("reason"):
                 details.append(f"原因  {event['reason']}")
@@ -1270,6 +1299,7 @@ class MiniTuiApp(App[None]):
                     details.append(f"目录  {params['cwd']!r}")
             perm_block = PermissionBlock(
                 tool_use_id, tool_name, param_preview, event.get("choices"), "\n".join(details),
+                external=external,
             )
             perm_block.display = not self._pending_permission_blocks
             self._pending_permission_blocks[tool_use_id] = perm_block

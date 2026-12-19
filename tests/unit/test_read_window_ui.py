@@ -14,6 +14,7 @@ from mini_claude.tui.app import MiniTuiApp, PermissionBlock, PermissionSelect, T
 async def test_short_terminal_shows_entire_approval(monkeypatch, width, resolution):
     app = MiniTuiApp("127.0.0.1", 0)
     monkeypatch.setattr(app, "_socket_loop", AsyncMock())
+    app._client = AsyncMock(spec=SocketClient)
     params = {"app": "Notes", "window_title": "Meeting Agenda"}
     event = {"run_id": "r", "tool_name": "read_window", "tool_use_id": "u"}
     async with app.run_test(size=(width, 14)) as pilot:
@@ -35,7 +36,8 @@ async def test_short_terminal_shows_entire_approval(monkeypatch, width, resoluti
         assert app.query_one(PermissionSelect).has_focus
         if resolution == "enter":
             await pilot.press("enter")
-        elif resolution == "timeout":
+            app._client.send_command.assert_awaited_once()
+        if resolution == "timeout":
             app._handle_event({"type": "permission.denied", "decision": "timeout", **event})
         else:
             app._handle_event({"type": "permission.granted", "decision": "allow_once", **event})
@@ -76,6 +78,8 @@ async def test_read_window_approval_and_result(monkeypatch):
         client.send_command.assert_awaited_once_with(
             "permission.respond", {"tool_use_id": "u", "decision": "allow_once"},
         )
+        app._handle_event({"type": "permission.granted", "decision": "allow_once", **event})
+        await pilot.pause()
         assert title in approval.render().plain
         assert "已允许本次操作" in approval.render().plain
         output = f"Captured TextEdit window {title!r}."

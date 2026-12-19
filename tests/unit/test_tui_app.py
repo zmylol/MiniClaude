@@ -72,6 +72,7 @@ async def test_first_run_replaces_welcome() -> None:
 async def test_conversation_footer_and_prompt() -> None:
     app = MiniTuiApp("127.0.0.1", 0)
     app._session_id = "chat"
+    app._client = AsyncMock()
     with patch.object(app, "_socket_loop", AsyncMock()):
         async with app.run_test(size=(80, 24)) as pilot:
             app._handle_event(dict(type="session.waiting_for_input", session_id="chat"))
@@ -79,8 +80,11 @@ async def test_conversation_footer_and_prompt() -> None:
             assert app.query_one("#help").display
             app._handle_event(dict(type="permission.requested", tool_use_id="help", tool_name="bash"))
             await pilot.pause()
+            await pilot.press("ctrl+g")
             assert not app.query_one("#help").display
             await pilot.press("n")
+            app._handle_event(dict(type="permission.denied", tool_use_id="help", decision="deny_once"))
+            await pilot.pause()
             assert app.query_one("#help").display
             await pilot.press("escape", "slash")
             assert not app.query_one("#help").display
@@ -154,6 +158,8 @@ async def test_pending_commands_remain_paired_on_resize() -> None:
             app._client.send_command.assert_awaited_once_with(
                 "permission.respond", {"tool_use_id": "first", "decision": "deny_once"}
             )
+            app._handle_event(dict(type="permission.denied", tool_use_id="first", decision="deny_once"))
+            await pilot.pause()
             assert "echo second" in app.query_one("PermissionBlock.pending Static").render().plain
             app._handle_event(dict(type="permission.denied", tool_use_id="second", decision="timeout"))
             await pilot.pause()
@@ -165,6 +171,7 @@ async def test_pending_commands_remain_paired_on_resize() -> None:
 # 设计：用超过日志高度的命令和截断预览，验证显示完整参数且可通过键盘抵达最后一行。
 async def test_approval_pages_through_long_commands() -> None:
     app = MiniTuiApp("127.0.0.1", 0)
+    app._client = AsyncMock()
     with patch.object(app, "_socket_loop", AsyncMock()):
         async with app.run_test(size=(40, 14)) as pilot:
             command = "echo begin\n" * 10 + "echo end"
@@ -179,6 +186,8 @@ async def test_approval_pages_through_long_commands() -> None:
             await pilot.press("pageup")
             assert approval.scroll_y == 0
             await pilot.press("pagedown", "n")
+            app._handle_event(dict(type="permission.denied", tool_use_id="a", decision="deny_once"))
+            await pilot.pause()
             assert approval.scroll_y == 0
             assert "已拒绝" in approval.query_one(Static).render().plain
 
