@@ -105,18 +105,29 @@ async def invoke_tool(
 
     if permission_manager is not None:
         approved = permission_manager.assessment(tool_call.name, params, session_id)
+        requested = False
 
         # 将审批请求关联到本次运行。
         async def _emit_permission(raw: dict[str, Any]) -> None:
+            nonlocal requested
+            requested = True
             await bus.publish(PermissionRequestedEvent(**raw, run_id=run_id))
 
-        allowed, decision = await permission_manager.check_and_wait(
-            tool_use_id=tool_call.id,
-            tool_name=tool_call.name,
-            params=params,
-            session_id=session_id,
-            event_emitter=_emit_permission,
-        )
+        try:
+            allowed, decision = await permission_manager.check_and_wait(
+                tool_use_id=tool_call.id,
+                tool_name=tool_call.name,
+                params=params,
+                session_id=session_id,
+                event_emitter=_emit_permission,
+            )
+        except asyncio.CancelledError:
+            # 外层取消也要关闭已发出的审批卡，避免后续请求一直排队。
+            if requested:
+                await bus.publish(PermissionDeniedEvent(
+                    run_id=run_id, tool_use_id=tool_call.id, decision="cancelled", ts=_now(),
+                ))
+            raise
         if allowed:
             if decision not in ("auto_allow",):
                 await bus.publish(

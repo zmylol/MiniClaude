@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
 
+from mini_claude.core.bus.events import PermissionDeniedEvent, PermissionRequestedEvent
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.types import ToolCallBlock
 from mini_claude.core.permissions.manager import PermissionManager
@@ -78,6 +80,37 @@ async def _run(
 
 
 # --- tests -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("requested", [True, False])
+# 功能：取消工具调用时仅结束已经发出的审批请求，并向外层传播取消。
+# 设计：分别在真实人工审批挂起后取消和请求发出前模拟取消，核对拒绝事件数量、关联编号和原因。
+async def test_cancel_pending_approval(requested: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    registry = ToolRegistry()
+    registry.register(_EchoTool())
+    manager = PermissionManager()
+    bus = EventBus()
+    waiting = asyncio.Event()
+    denied = []
+
+    # 收到审批卡后通知外层任务，并记录最终拒绝结果。
+    async def collect(event: BaseModel) -> None:
+        if isinstance(event, PermissionRequestedEvent):
+            waiting.set()
+        elif isinstance(event, PermissionDeniedEvent):
+            denied.append((event.run_id, event.tool_use_id, event.decision))
+
+    bus.subscribe(collect)
+    if not requested:
+        monkeypatch.setattr(manager, "check_and_wait", AsyncMock(side_effect=asyncio.CancelledError))
+    call = _call("echo", {"msg": "hi"})
+    task = asyncio.create_task(invoke_tool(registry, call, bus, "r", permission_manager=manager))
+    if requested:
+        await asyncio.wait_for(waiting.wait(), 1)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert denied == ([("r", "t1", "cancelled")] if requested else [])
 
 
 # 功能：审批期间工作目录别名发生变化时仍在原先确认的真实目录执行。
