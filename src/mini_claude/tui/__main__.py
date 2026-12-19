@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from mini_claude.core.config import get_config
-from mini_claude.tui.app import MiniTuiApp
+from mini_claude.tui.app import run
 
 _DEFAULT_TUI_LOG = "~/.mini/logs/tui.log"
 
@@ -43,8 +43,7 @@ def main() -> None:
 
     config = get_config()
     _setup_logging(config.logging.level)
-    app = MiniTuiApp(config.host, config.port, replay_run_id=args.replay)
-    app.run()
+    run(config, replay_run_id=args.replay)
 
 
 if __name__ == "__main__":

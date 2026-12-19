@@ -3,18 +3,22 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import subprocess
 import time
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from rich.markdown import Markdown
 from rich.text import Text
-from textual import events, on
+from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
+from textual.css.styles import Styles
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Label, Static, TextArea
@@ -25,7 +29,39 @@ from mini_claude.core.transport.socket_client import IpcError, SocketClient
 
 log = logging.getLogger(__name__)
 
+ACCENT = "#E8A278"
+MUTED = "#929292"
+TEXT = "#E5E5E5"
+SUCCESS = "#8EC07C"
+WARNING = "#E5C07B"
+ERROR = "#F08080"
 
+
+# 顶栏显示客户端所在目录和当前分支，未安装 Git 或游离 HEAD 时只显示目录。
+def _project_title() -> Text:
+    cwd = Path.cwd()
+    title = Text(cwd.name or str(cwd), no_wrap=True, overflow="ellipsis")
+    try:
+        branch = subprocess.run(
+            ["git", "branch", "--show-current"], capture_output=True, timeout=1, text=True
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return title
+    if branch.returncode == 0 and branch.stdout.strip():
+        title.append("  ·  " + branch.stdout.strip())
+    return title
+
+
+# 已知 Claude 型号在页脚显示系列名，其他模型沿用原名。
+def _model_label(model: str) -> Text:
+    for family in ("sonnet", "opus", "haiku"):
+        if model.startswith("claude-") and family in model.split("-"):
+            model = family.title()
+            break
+    return Text(model, no_wrap=True, overflow="ellipsis")
+
+
+# 截断过长的摘要。
 def _preview(s: str, n: int) -> str:
     return s[:n] + "…" if len(s) > n else s
 
@@ -33,7 +69,7 @@ def _preview(s: str, n: int) -> str:
 class LLMStreamBlock(Static):
     """在同一个 Static widget 中累积 LLM 流式 token。"""
 
-    DEFAULT_CSS = "LLMStreamBlock { padding: 0 2; color: $text; }"
+    DEFAULT_CSS = "LLMStreamBlock { width: 1fr; color: #E5E5E5; }"
 
     # 初始化为空文本块
     def __init__(self) -> None:
@@ -61,12 +97,21 @@ class ToolCallBlock(Widget):
     """可折叠的工具调用块：折叠时显示摘要，点击后展开完整 params 和 output。"""
 
     DEFAULT_CSS = """
-    ToolCallBlock { height: auto; padding: 0 2; color: $text-muted; }
-    ToolCallBlock > .summary { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    ToolCallBlock > .summary:hover { color: $text; }
-    ToolCallBlock > .detail { display: none; padding: 0 2 0 4; color: $text-muted; }
+    ToolCallBlock { height: auto; padding: 0 2 0 4; color: #929292; }
+    ToolCallBlock > .summary { height: 1; }
+    ToolCallBlock > .summary:hover { color: #E5E5E5; }
+    ToolCallBlock > .detail { display: none; padding: 0 0 0 2; }
     ToolCallBlock.expanded > .detail { display: block; }
     """
+
+    _TARGETS = {
+        "read_file": ("Read", "path"),
+        "write_file": ("Write", "path"),
+        "list_dir": ("List", "path"),
+        "bash": ("Bash", "command"),
+        "read_window": ("Window", "app"),
+        "spawn_agent": ("Agent", "description"),
+    }
 
     # 初始化工具调用信息
     def __init__(self, tool_name: str, params: dict[str, Any]) -> None:
@@ -82,32 +127,42 @@ class ToolCallBlock(Widget):
     def compose(self) -> ComposeResult:
         yield Static(self._summary(), classes="summary")
         yield Static("", classes="detail")
+        if self._tool_name == "bash":
+            yield Static("", classes="tool-meta")
 
-    # 只显示折叠方向、工具名和执行状态
+    # 仅预览已知工具的操作目标，输出和其余参数留在详情中。
     def _summary(self) -> Text:
         arrow = "▾ " if self.has_class("expanded") else "▸ "
         if self._tool_name == "note_save" and self._finished and not self._is_error:
-            return Text.assemble(arrow, ("remembered", "green"))
+            return Text.assemble(arrow, ("已记住", SUCCESS))
 
+        line = Text(arrow, no_wrap=True, overflow="ellipsis")
         if not self._finished:
-            status = ("running", "dim")
+            line.append("执行中  ", ACCENT)
         elif self._is_error:
-            status = ("failed", "red")
-        else:
-            status = ("done", "green")
-        return Text.assemble(arrow, status, ("  " + self._tool_name, "bold"))
+            line.append("失败  ", ERROR)
+        label, key = self._TARGETS.get(self._tool_name, (self._tool_name, ""))
+        line.append(label, f"bold {TEXT}")
+        if key:
+            target = self._params.get(key, "." if self._tool_name == "list_dir" else "")
+            if isinstance(target, str) and target:
+                line.append(" " * max(2, 7 - len(label)) + " ↵ ".join(target.splitlines()))
+        return line
 
     # 刷新摘要与已展开的详情，参数和结果均按纯文本显示
     def _refresh_tool(self) -> None:
         self.query_one(".summary", Static).update(self._summary())
         if not self.has_class("expanded"):
             return
-        params = json.dumps(self._params, ensure_ascii=False, indent=2)
-        detail = Text.assemble(("params\n", "dim"), params)
+        params = "参数\n" + json.dumps(self._params, ensure_ascii=False, indent=2)
+        detail = Text()
         if self._finished:
-            detail.append("\n\nerror\n" if self._is_error else "\n\noutput\n", "dim")
-            detail.append(self._output)
-            detail.append(f"\n\nelapsed: {self._elapsed_ms}ms", "dim")
+            detail.append("└─ " + self._output.rstrip("\n"), ERROR if self._is_error else MUTED)
+            params = f"耗时 {self._elapsed_ms}ms\n" + params
+        if self._tool_name == "bash" and self._finished:
+            self.query_one(".tool-meta", Static).update(Text(params))
+        else:
+            detail.append(("\n" if self._finished else "") + params)
         self.query_one(".detail", Static).update(detail)
 
     # 工具调用完成时刷新已挂载的组件，保留当前折叠状态
@@ -119,9 +174,10 @@ class ToolCallBlock(Widget):
         if self.children:
             self._refresh_tool()
 
-    @on(events.Click, ".summary")
     # 只在点击摘要时切换折叠，展开末行工具时将详情滚入视口
-    def _toggle_details(self) -> None:
+    def on_click(self, event: events.Click) -> None:
+        if not self.query_one(".summary").region.contains_point(event.screen_offset):
+            return
         self.toggle_class("expanded")
         self._refresh_tool()
         if self.has_class("expanded"):
@@ -137,15 +193,15 @@ class PermissionSelect(Static):
     PermissionSelect {
         height: auto;
         padding: 0 2;
-        margin-bottom: 1;
+        color: #E5E5E5;
     }
     """
 
     _CHOICES: tuple[tuple[str, str, str], ...] = (
-        ("allow_once",   "Allow once",   "y / 1"),
-        ("always_allow", "Always allow", "a / 2"),
-        ("deny_once",    "Deny",         "n / 3"),
-        ("always_deny",  "Always deny",  "d / 4"),
+        ("allow_once",   "允许本次操作",     "y / 1"),
+        ("always_allow", "始终允许此工具",   "a / 2"),
+        ("deny_once",    "拒绝本次操作",     "n / 3"),
+        ("always_deny",  "始终拒绝此工具",   "d / 4"),
     )
     _KEY_MAP: dict[str, str] = {
         "y": "allow_once",  "1": "allow_once",
@@ -169,6 +225,7 @@ class PermissionSelect(Static):
         self._tool_use_id = tool_use_id
         self._cursor = 0
 
+    # 挂载后立即交给键盘操作。
     def on_mount(self) -> None:
         self.update(self._render_ui())
         self.focus()
@@ -190,7 +247,10 @@ class PermissionSelect(Static):
 
     # 焦点到达时记录，用于确认 focus() 是否真正生效
     def on_focus(self, event: events.Focus) -> None:
-        log.debug("PermissionSelect.on_focus  has_focus=%s  app.focused=%r", self.has_focus, self.app.focused)
+        log.debug(
+            "PermissionSelect.on_focus  has_focus=%s  app.focused=%r",
+            self.has_focus, self.app.focused
+        )
 
     # 焦点离开时记录，用于追踪是否被其他控件抢走焦点
     def on_blur(self, event: events.Blur) -> None:
@@ -201,17 +261,24 @@ class PermissionSelect(Static):
         lines: list[str] = []
         for i, (_, label, key_hint) in enumerate(self._CHOICES):
             if i == self._cursor:
-                lines.append(f"  [bold cyan]❯ {label}[/bold cyan]  [dim]{key_hint}[/dim]")
+                lines.append(f"[bold {ACCENT}]❯ {label}[/]  [{MUTED}]{key_hint}[/]")
             else:
-                lines.append(f"    {label}  [dim]{key_hint}[/dim]")
-        lines.append("[dim]  ↑↓ navigate   enter confirm[/dim]")
+                lines.append(f"  {label}  [{MUTED}]{key_hint}[/]")
+        lines.append(f"[{MUTED}]  ↑↓ 选择  Enter 确认  PgUp/Dn 翻页[/]")
         return "\n".join(lines)
 
     # 方向键导航；快捷键直接选择；enter 确认光标位置
     def on_key(self, event: events.Key) -> None:
         log.debug("PermissionSelect.on_key  key=%r  char=%r", event.key, event.character)
         key = event.key
-        if key in ("up", "k"):
+        if key in ("pageup", "pagedown"):
+            event.stop()
+            block = self.app.query_one("PermissionBlock.pending", PermissionBlock)
+            if key == "pageup":
+                block.scroll_page_up(animate=False)
+            else:
+                block.scroll_page_down(animate=False)
+        elif key in ("up", "k"):
             event.stop()
             self._cursor = (self._cursor - 1) % len(self._CHOICES)
             self.update(self._render_ui())
@@ -234,15 +301,15 @@ class PermissionSelect(Static):
         self.post_message(self.Decided(self, self._tool_use_id, decision))
 
 
-class PermissionBlock(Static):
-    """日志里的权限审批摘要"""
+class PermissionBlock(VerticalScroll, can_focus=False):
+    """待审批时可翻页，决定后在日志里留下单行摘要。"""
 
     _LABEL_MAP: dict[str, str] = {
-        "allow_once":   "allowed (once)",
-        "always_allow": "always allowed",
-        "deny_once":    "denied",
-        "always_deny":  "always denied",
-        "timeout":      "⏱ timed out",
+        "allow_once":   "已允许本次操作",
+        "always_allow": "已始终允许此工具",
+        "deny_once":    "已拒绝本次操作",
+        "always_deny":  "已始终拒绝此工具",
+        "timeout":      "审批超时",
     }
     LABEL_MAP = _LABEL_MAP
 
@@ -259,13 +326,14 @@ class PermissionBlock(Static):
         self._tool_name = tool_name
         self._param_preview = param_preview
         self._resolved = False
-        super().__init__(self._approval_line("? permission", "bold red"), classes="log-line")
+        self._line = Static(self._approval_line("需要确认", f"bold {WARNING}"))
+        super().__init__(self._line, classes="log-line pending")
 
     # 把工具名称和审批目标按原文展示，保留窗口标题中的括号和标记。
     def _approval_line(self, heading: str, style: str) -> Text:
         line = Text.assemble((heading, style), ("  " + self._tool_name, "bold"))
         if self._param_preview:
-            line.append("  " + self._param_preview, "dim")
+            line.append("  " + self._param_preview)
         return line
 
     # 将块收缩为单行摘要并发布 Resolved 消息
@@ -274,10 +342,11 @@ class PermissionBlock(Static):
             return
         self._resolved = True
         allowed = decision in ("allow_once", "always_allow")
-        heading = "✓ permission" if allowed else "✗ permission"
+        self.remove_class("pending")
+        heading = "✓ " if allowed else "✗ "
         label = self._LABEL_MAP.get(decision, decision)
-        line = self._approval_line(heading, "bold green" if allowed else "bold red")
-        self.update(line.append("  " + label, "dim"))
+        self.scroll_home(force=True, animate=False)
+        self._line.update(self._approval_line(heading + label, SUCCESS if allowed else ERROR))
         self.post_message(self.Resolved(self, decision))
 
 
@@ -291,8 +360,8 @@ class SlashCompleteWidget(Static):
         height: auto;
         padding: 0 1;
         margin: 0 2;
-        background: $surface;
-        border: round $surface-lighten-2;
+        background: #202020;
+        color: #929292;
     }
     """
 
@@ -339,42 +408,44 @@ class SlashCompleteWidget(Static):
     def has_selection(self) -> bool:
         return len(self._filtered) > 0
 
+    # 初次挂载时按可用行数绘制。
     def on_mount(self) -> None:
         self._redraw()
 
-    # 渲染筛选后的命令列表，高亮当前光标项
+    # 每个候选只占一行，始终给输入区和状态栏留出空间。
     def _redraw(self) -> None:
         if not self._filtered:
-            self.update("[dim]  no matching commands[/dim]")
+            self.update(Text("  没有匹配的命令"))
             return
-        lines: list[str] = []
-        for i, (name, desc) in enumerate(self._filtered):
-            desc_part = f"  [dim]{desc}[/dim]" if desc else ""
-            if i == self._cursor:
-                lines.append(f"  [bold cyan]❯ /{name}[/bold cyan]{desc_part}")
-            else:
-                lines.append(f"    [cyan]/{name}[/cyan]{desc_part}")
-        lines.append("[dim]  ↑↓ navigate   tab/enter select   esc dismiss[/dim]")
-        self.update("\n".join(lines))
+        width, height = self.app.size
+        count = max(1, min(5, height - 10))
+        start = max(0, min(self._cursor - count // 2, len(self._filtered) - count))
+        menu = Text()
+        for i in range(start, min(start + count, len(self._filtered))):
+            name, desc = self._filtered[i]
+            selected = i == self._cursor
+            row = Text("❯ " if selected else "  ", style=ACCENT if selected else TEXT)
+            row.append("/" + name, "bold" if selected else "")
+            if width >= 50 and desc:
+                row.append("  " + desc, MUTED)
+            row.truncate(max(1, width - 6), overflow="ellipsis")
+            menu.append(row).append("\n")
+        self.update(menu.append("  ↑↓ 选择  Tab 补全  Esc 关闭"))
 
 
 class ChatTextArea(TextArea):
     """支持 Enter 提交、Cmd/Shift/Alt+Enter 换行的多行聊天输入框。"""
 
     DEFAULT_CSS = """
-    ChatTextArea {
+    ChatTextArea, ChatTextArea:focus {
         height: auto;
-        min-height: 3;
-        max-height: 12;
-        border: round $surface-lighten-2;
-        background: $background;
-        padding: 0 1;
-        margin: 1 2;
+        min-height: 1;
+        max-height: 40vh;
+        border: none;
+        background: #171717;
+        color: #E5E5E5;
+        padding: 0;
         scrollbar-size-vertical: 1;
-    }
-    ChatTextArea:focus {
-        border: round $accent;
-        background: $background;
     }
     """
 
@@ -394,6 +465,7 @@ class ChatTextArea(TextArea):
     # 文本变化时检测 / 前缀，通知宿主 App 更新自动补全弹窗
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         text = self.text
+        self.app.query_one("#help").set_class(text == "?", "open")
         if text.startswith("/") and " " not in text:
             self.post_message(ChatTextArea.SlashChanged(query=text[1:]))
         else:
@@ -402,6 +474,11 @@ class ChatTextArea(TextArea):
     # Enter 提交；↑↓/Tab/Esc 路由到自动补全弹窗；Cmd/Shift/Alt+Enter 插入换行；其余键交回 TextArea
     async def _on_key(self, event: events.Key) -> None:
         key = event.key
+        if key in ("escape", "enter") and self.text == "?":
+            event.stop()
+            event.prevent_default()
+            self.text = ""
+            return
 
         popup: SlashCompleteWidget | None = None
         try:
@@ -450,6 +527,9 @@ class ChatTextArea(TextArea):
 
 @dataclass
 class _RunUsage:
+    started_at: str = ""
+    tools: int = 0
+    command: str = ""
     inputs: int = 0
     outputs: int = 0
     cache_reads: int = 0
@@ -457,61 +537,96 @@ class _RunUsage:
     context_pct: float | None = None
 
 
+class Transcript(VerticalScroll):
+    """窗口调整前停在末行时，正文重新换行后仍显示最新消息。"""
+
+    follow_resize = False
+
+    # Textual 在容器收到 Resize 前已完成重排，可以按新高度定位滚动条。
+    def on_resize(self) -> None:
+        if self.follow_resize:
+            self.follow_resize = False
+            self.scroll_end(animate=False)
+
+
 class MiniTuiApp(App[None]):
     """MiniClaude TUI：终端滚屏风格，实时展示 agent 执行过程。"""
 
     TITLE = "MiniClaude"
     BINDINGS = [
-        Binding("ctrl+q", "quit", "quit"),
+        Binding("ctrl+q", "quit", "退出"),
+        Binding("ctrl+o", "details", "执行详情", priority=True),
     ]
     CSS = """
-    Screen { background: $background; }
-    #header {
-        height: 1;
-        background: $surface;
-        color: $text;
-        padding: 0 1;
-    }
-    #endpoint { width: 1fr; text-wrap: nowrap; text-overflow: ellipsis; }
-    #session { max-width: 50%; text-wrap: nowrap; text-overflow: ellipsis; }
+    Screen { background: #171717; color: #E5E5E5; }
+    #header, #composer, #footer { margin: 0 2; }
+    #header { height: 2; border-bottom: solid #494949; }
+    #brand { width: 1fr; height: 1; color: #E8A278; text-style: bold; }
+    #project { max-width: 55%; height: 1; color: #929292; }
     #log-view {
         height: 1fr;
         scrollbar-size-vertical: 1;
         scrollbar-size-horizontal: 1;
+        scrollbar-background: #171717;
+        scrollbar-color: #494949;
     }
-    #banner { padding: 1 2 0 2; }
-    Static.user-turn { color: $text; padding: 1 2 0 2; }
-    Static.run-header { color: $text-muted; padding: 1 2 0 2; }
-    Static.step-divider, Static.run-progress { color: $text-muted; padding: 0 2; }
-    Static.run-ok { color: green; padding: 0 2 1 2; }
-    Static.run-blocked { color: yellow; padding: 0 2 1 2; }
-    Static.run-err { color: red; padding: 0 2 1 2; }
-    Static.usage {
-        display: none;
-        height: 1;
-        padding: 0 2;
-        color: $text-muted;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
+    #banner, .user-turn, .run-header { padding: 1 2 0 2; }
+    .reply { height: auto; margin: 1 2; }
+    .reply Label, #chevron { width: 2; color: #E8A278; }
+    .diagnostic, .tool-meta, #details, #help { display: none; }
+    Screen.details .diagnostic, Screen.details #details, #help.open { display: block; }
+    Screen.details ToolCallBlock.expanded > .tool-meta { display: block; padding-left: 2; }
+    #details { height: auto; padding: 0 2; color: #929292; }
+    #usage, #connection { height: 1; }
+    .diagnostic, .run-progress { color: #929292; padding: 0 2 0 4; }
+    .run-ok, .run-blocked, .run-err { padding: 0 2 0 4; margin: 1 0; color: #929292; }
+    .log-line { padding: 0 2; }
+    PermissionBlock { height: 1; overflow: hidden; color: #929292; }
+    PermissionBlock.pending {
+        dock: bottom;
+        height: auto;
+        max-height: 100%;
+        overflow-y: auto;
+        scrollbar-size-vertical: 1;
+        color: #E5E5E5;
     }
-    Static.log-line { padding: 0 2; }
+    #help { padding: 0 2; color: #929292; }
+    #composer {
+        height: auto;
+        border-top: solid #555555;
+        border-bottom: solid #555555;
+    }
+    #prompt .text-area--cursor { background: #E8A278; color: #171717; }
+    #prompt .text-area--cursor-line { background: #171717; }
+    #prompt .text-area--placeholder { color: #929292; }
+    #prompt .text-area--selection { background: #62402E; }
+    #footer { height: 1; color: #929292; }
+    #model { height: 1; max-width: 30%; }
+    #context { height: 1; width: auto; }
+    #hints { height: 1; }
+    #spacer { width: 1fr; height: 1; }
+    #state { height: 1; }
+    Screen.approval #composer, Screen.approval #footer, Screen.approval #details,
+    Screen.approval #help, Screen.approval SlashCompleteWidget { display: none; }
     """
+    # Textual 0.75 不识别这两个样式属性，旧版由 Rich 处理单行截断。
+    if hasattr(Styles(), "text_wrap") and hasattr(Styles(), "text_overflow"):
+        CSS += """
+        #project, #model, #usage, #connection, ToolCallBlock > .summary {
+            text-wrap: nowrap;
+            text-overflow: ellipsis;
+        }
+        """
 
     _BANNER = (
-        "[bold cyan]███╗   ███╗██╗███╗   ██╗██╗ █████╗██╗     █████╗ ██╗   ██╗█████╗ █████╗\n"
-        "████╗ ████║██║████╗  ██║██║██╔═══╝██║    ██╔══██╗██║   ██║██╔═██╗██╔══╝\n"
-        "██╔████╔██║██║██╔██╗ ██║██║██║    ██║    ███████║██║   ██║██║ ██║████╗\n"
-        "██║╚██╔╝██║██║██║╚██╗██║██║██║    ██║    ██╔══██║██║   ██║██║ ██║██╔═╝\n"
-        "██║ ╚═╝ ██║██║██║ ╚████║██║╚█████╗██████╗██║  ██║╚██████╔╝█████╔╝█████╗\n"
-        "╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═╝ ╚════╝╚═════╝╚═╝  ╚═╝ ╚═════╝ ╚════╝ ╚════╝[/bold cyan]\n"
-        "[dim]  输入消息开始对话  ·  键入 / 触发 skill  ·  Ctrl+Q 退出[/dim]"
-    )
-    _COMPACT_BANNER = (
-        "[bold cyan]MiniClaude[/bold cyan]\n[dim]Enter 发送 · / 命令 · Ctrl+Q 退出[/dim]"
+        "[bold]今天想做点什么？[/]\n\n"
+        f"[{MUTED}]Enter 发送  ·  Ctrl+J 换行  ·  / 命令[/]"
     )
 
     # 初始化连接参数和 TUI 内部状态
-    def __init__(self, host: str, port: int, replay_run_id: str | None = None) -> None:
+    def __init__(
+        self, host: str, port: int, replay_run_id: str | None = None, *, model: str = ""
+    ) -> None:
         super().__init__()
         self._host = host
         self._port = port
@@ -521,44 +636,76 @@ class MiniTuiApp(App[None]):
         self._pending_tool_blocks: dict[str, ToolCallBlock] = {}
         self._pending_permission_blocks: dict[str, PermissionBlock] = {}
         self._session_id: str | None = None
+        self._last_session_run_id: str | None = None
         self._busy = False
         self._pending_goal: str | None = None
+        self._model = Label(_model_label(model), id="model")
+        self._separator = Label("  ·  ", id="separator")
+        self._context_label = Label("", id="context")
         self._usage_line = Static(id="usage", classes="usage")
+        self._clear_usage()
+        self._usage_run_id: str | None = None
         self._usage_by_run: dict[str, _RunUsage] = defaultdict(_RunUsage)
         self._slash_items: list[tuple[str, str]] = []
         self._subagent_run_ids: dict[str, str] = {}  # child run_id -> description
         self._subagent_start_times: dict[str, float] = {}  # child run_id -> start time
 
-    # 顶栏为连接状态留出空间，地址过长时截断。
+    # 固定项目名称、输入区和状态栏，只有对话正文参与滚动。
     def compose(self) -> ComposeResult:
         with Horizontal(id="header"):
-            title = Text.assemble(("MiniClaude", "bold"), (f"  {self._host}:{self._port}", "dim"))
-            yield Label(title, id="endpoint")
-            yield Label("", id="session")
-            yield Label("[dim]  connecting...[/dim]", id="state")
-        with VerticalScroll(id="log-view"):
+            yield Label("✳ MiniClaude", id="brand")
+            yield Label(_project_title(), id="project")
+        with Transcript(id="log-view"):
             yield Static(self._BANNER, id="banner")
-        yield self._usage_line
-        yield ChatTextArea(id="prompt", show_line_numbers=False)
+        with Vertical(id="details"):
+            yield self._usage_line
+            yield Static("", id="connection")
+        yield Static(
+            "Enter 发送    Ctrl+J 换行    / 命令\n"
+            "Ctrl+O 执行详情    Ctrl+Q 退出\n"
+            "点击工具行展开    Esc 关闭帮助",
+            id="help",
+        )
+        with Horizontal(id="composer"):
+            yield Label("❯", id="chevron")
+            yield ChatTextArea(id="prompt", show_line_numbers=False)
+        with Horizontal(id="footer"):
+            yield self._model
+            yield self._separator
+            yield self._context_label
+            yield Static(id="spacer")
+            yield Label("/ 命令   ? 帮助", id="hints")
+            yield Label("", id="state")
 
-    # 小窗口使用简短提示，窄屏隐藏会话编号。
+    # 窄屏优先保留连接状态和上下文。
     def on_resize(self, event: events.Resize) -> None:
         width, height = event.size
-        self.query_one("#session").display = width >= 64
+        transcript = self.query_one(Transcript)
+        transcript.follow_resize = transcript.is_vertical_scroll_end
+        self.query_one("#hints").display = width >= 68
+        for popup in self.query(SlashCompleteWidget):
+            self.call_after_refresh(popup._redraw)
+        self._model.display = width >= 44
+        self._separator.display = self._model.display and self._context_label.display
+        self.query_one("#project").display = width >= 32
         banner = self.query_one("#banner", Static)
         if banner.display:
-            banner.update(self._BANNER if width >= 80 and height >= 14 else self._COMPACT_BANNER)
+            banner.update(self._BANNER if width >= 44 and height >= 14 else "今天想做点什么？")
 
+    # 在紧凑对话和带运行编号、步骤、日志及用量的详细视图之间切换。
+    def action_details(self) -> None:
+        self.screen.toggle_class("details")
+        self._follow_log()
+
+    # 连接前先禁用输入，避免未就绪时提交消息。
     def on_mount(self) -> None:
         self._slash_items = self._build_slash_items()
+        self._update_header("connecting")
         self.run_worker(self._socket_loop(), exclusive=True, name="socket")
-        prompt = self.query_one("#prompt", ChatTextArea)
-        prompt.disabled = True
-        prompt.border_title = "connecting..."
 
     # 构建斜杠命令候选列表：内建命令 + 所有已注册 skill
     def _build_slash_items(self) -> list[tuple[str, str]]:
-        items: list[tuple[str, str]] = [("compact", "compress context window")]
+        items: list[tuple[str, str]] = [("compact", "压缩上下文")]
         try:
             loader = SkillLoader()
             for skill in loader.list_all_skills():
@@ -584,7 +731,7 @@ class MiniTuiApp(App[None]):
             popup.set_query(query)
         except NoMatches:
             popup = SlashCompleteWidget(self._slash_items)
-            self.mount(popup, before="#prompt")
+            self.mount(popup, before="#composer")
             popup.set_query(query)
 
     # 用户选中自动补全项后将 /{name} 填入输入框并移除弹窗
@@ -632,7 +779,7 @@ class MiniTuiApp(App[None]):
             try:
                 await self._client.send_command("session.close", {"session_id": self._session_id})
             except (IpcError, RuntimeError, OSError):
-                self._append(Static("[yellow]warning: failed to close session[/yellow]"))
+                self._append(Static(Text("关闭会话失败", WARNING)))
         self.exit()
 
     # 将输入框提交内容发送给当前 chat session；用 worker 发送，避免 await 阻塞 App 消息泵
@@ -647,16 +794,15 @@ class MiniTuiApp(App[None]):
                 self.run_worker(self._do_compact(), name="compact", exclusive=False)
             return
         if self._client is None or self._session_id is None or self._busy:
-            self._append(Static("[yellow]agent busy or disconnected[/yellow]", classes="log-line"))
+            self._append(Static(Text("任务执行中或连接已断开", WARNING), classes="log-line"))
             return
         self._busy = True
         prompt = event.text_area
         prompt.text = ""
         prompt.disabled = True
-        prompt.read_only = False
-        prompt.border_title = "agent is working..."
         self._pending_goal = content
-        self._append(Static(Text.assemble(("> ", "bold"), content), classes="user-turn"))
+        turn = Text.assemble(("❯ ", ACCENT), (content, "bold"))
+        self._append(Static(turn, classes="user-turn"))
         self._update_header("running")
         self.run_worker(self._do_send_message(content), name="send_message", exclusive=False)
 
@@ -664,7 +810,7 @@ class MiniTuiApp(App[None]):
     async def _do_compact(self) -> None:
         if self._client is None or self._session_id is None:
             return
-        self._append(Static("[dim]⚡ compacting context...[/dim]", classes="log-line"))
+        self._append(Static(Text("正在压缩上下文…", MUTED), classes="log-line"))
         try:
             result = await self._client.send_command(
                 "session.compact",
@@ -672,14 +818,12 @@ class MiniTuiApp(App[None]):
             )
             summary_tokens = result.get("summary_tokens", 0)
             saved_tokens = result.get("saved_tokens", 0)
-            self._usage_line.display = False
-            self._append(Static(
-                f"[bold cyan]⚡ Context compacted[/bold cyan]"
-                f"  [dim]summary={summary_tokens} tokens  saved≈{saved_tokens} tokens[/dim]",
-                classes="log-line",
-            ))
+            if self._usage_run_id == self._last_session_run_id:
+                self._clear_usage()
+            message = f"已压缩上下文  ·  摘要 {summary_tokens} tokens  ·  节省约 {saved_tokens}"
+            self._append(Static(Text(message, MUTED), classes="log-line"))
         except (IpcError, RuntimeError, OSError) as e:
-            self._append(Static(f"[red]compact error: {e}[/red]", classes="log-line"))
+            self._append(Static(Text(f"压缩失败  {e}", ERROR), classes="log-line"))
 
     # 在 worker 中执行 IPC 发送，使 App 消息泵在 agent 运行期间仍能处理键盘/焦点等消息
     async def _do_send_message(self, content: str) -> None:
@@ -693,49 +837,55 @@ class MiniTuiApp(App[None]):
         except (IpcError, RuntimeError, OSError) as e:
             self._busy = False
             self._pending_goal = None
-            prompt = self._prompt()
-            if prompt is not None:
-                prompt.disabled = False
-                prompt.read_only = False
-                prompt.border_title = "type a message — enter to send, ⌘/⇧/⌥+enter for newline"
             self._update_header("ready")
-            self._append(Static(f"[red]send error: {e}[/red]", classes="log-line"))
+            self._append(Static(Text(f"发送失败  {e}", ERROR), classes="log-line"))
 
-    # 处理内联审批控件的用户决策：发送 IPC 响应并恢复输入框
+    # 处理键盘审批；超时或另一客户端已经处理的请求不再发送。
     async def on_permission_select_decided(self, msg: PermissionSelect.Decided) -> None:
-        tool_use_id = msg.tool_use_id
-        decision = msg.decision
-        log.info("permission decided tool_use_id=%s decision=%s", tool_use_id, decision)
-        try:
-            msg.widget.remove()
-            perm_block = self._pending_permission_blocks.pop(tool_use_id, None)
-            if perm_block is not None:
-                perm_block._resolve(decision)
-            if self._client is not None:
-                try:
-                    await self._client.send_command(
-                        "permission.respond",
-                        {"tool_use_id": tool_use_id, "decision": decision},
-                    )
-                except (IpcError, RuntimeError, OSError):
-                    pass
-            if not self._pending_permission_blocks:
-                p = self._prompt()
-                if p is not None:
-                    p.disabled = False
-                    p.read_only = False
-                    p.border_title = "type a message — enter to send, ⌘/⇧/⌥+enter for newline"
-                    p.focus()
-        except Exception:
-            log.exception("on_permission_select_decided failed tool_use_id=%s", tool_use_id)
+        if msg.tool_use_id not in self._pending_permission_blocks:
+            return
+        self._finish_permission(msg.tool_use_id, msg.decision)
+        if self._client is not None:
+            try:
+                await self._client.send_command(
+                    "permission.respond",
+                    {"tool_use_id": msg.tool_use_id, "decision": msg.decision},
+                )
+            except (IpcError, RuntimeError, OSError) as e:
+                self._append(Static(Text(f"审批发送失败  {e}", ERROR), classes="log-line"))
+
+    # 并发请求依次展示，只有当前请求结束时才切换键盘焦点。
+    def _finish_permission(self, tool_use_id: str, decision: str) -> None:
+        block = self._pending_permission_blocks.pop(tool_use_id, None)
+        if block is None:
+            return
+        active = block.display
+        block.display = True
+        block._resolve(decision)
+        if not active:
+            return
+        self.query(PermissionSelect).remove()
+        if self._pending_permission_blocks:
+            self._show_permission()
+        else:
+            self.screen.remove_class("approval")
+            prompt = self._prompt()
+            if prompt is not None and not prompt.disabled:
+                prompt.focus()
+            self._follow_log()
 
     # 追加日志，后台汇报到达时保留用户上翻查看的位置。
     def _append(self, widget: Widget) -> None:
         log_view = self.query_one("#log-view", VerticalScroll)
-        if widget.has_class("user-turn") or widget.has_class("run-header"):
+        if widget.has_class("user-turn") or widget.has_class("run-header") or isinstance(
+            widget, LLMStreamBlock
+        ):
             log_view.query_one("#banner").display = False
+        if isinstance(widget, LLMStreamBlock):
+            widget = Horizontal(Label("●"), widget, classes="reply")
         log_view.mount(widget)
-        if not widget.has_class("run-progress") or log_view.is_vertical_scroll_end:
+        background = widget.has_class("run-progress") or widget.has_class("diagnostic")
+        if not background or log_view.is_vertical_scroll_end:
             log_view.scroll_end(animate=False)
 
     # 正文增高或用量行首次占位时，仅在用户停留于末行时跟随滚动。
@@ -745,9 +895,12 @@ class MiniTuiApp(App[None]):
             if log_view.is_vertical_scroll_end:
                 log_view.scroll_end(animate=False)
 
-    # 将选择控件挂载到 Screen 顶层（#prompt 之前），避免 VerticalScroll 争抢焦点
-    def _mount_permission_select(self, select: PermissionSelect) -> None:
-        self.mount(select, before="#prompt")
+    # 审批选项替换输入区，始终紧邻固定在日志底部的请求。
+    def _show_permission(self) -> None:
+        uid, block = next(iter(self._pending_permission_blocks.items()))
+        block.display = True
+        self.screen.add_class("approval")
+        self.mount(PermissionSelect(uid), before="#composer")
 
     # 安全获取输入框，便于组件测试中未挂载时跳过 UI 操作
     def _prompt(self) -> ChatTextArea | None:
@@ -755,6 +908,11 @@ class MiniTuiApp(App[None]):
             return self.query_one("#prompt", ChatTextArea)
         except Exception:
             return None
+
+    # 详情和页脚共用同一份用量快照。
+    def _clear_usage(self) -> None:
+        self._usage_line.display = False
+        self._context_label.display = self._separator.display = False
 
     # 只累计已结算的请求，流式快照覆盖本步估算，窗口占用只取最近一次请求。
     def _update_usage(self, event: dict[str, Any], text: str = "") -> None:
@@ -790,32 +948,45 @@ class MiniTuiApp(App[None]):
             total.context_pct = pct
 
         approx = "" if kind == "llm.usage" else "≈"
-        line = Text(f"tokens in {inputs:,} out {approx}{outputs:,}")
+        line = Text(
+            f"tokens in {inputs:,} out {approx}{outputs:,}", no_wrap=True, overflow="ellipsis"
+        )
+        self._context_label.display = pct is not None
+        self._separator.display = self._model.display and pct is not None
         if pct is not None:
-            color = "bold red" if pct >= 0.85 else "yellow" if pct >= 0.70 else ""
+            color = ERROR if pct >= 0.85 else WARNING if pct >= 0.70 else MUTED
             line.append(f"  ctx {approx}{pct:.2%}", color)
+            self._context_label.update(Text(f"上下文 {approx}{pct:.0%}", style=color))
         if cached:
             line.append(f"  cache {cached:,}")
+        self._usage_run_id = run_id
         self._usage_line.update(line)
         if not self._usage_line.display:
             self._usage_line.display = True
             self._follow_log()
 
-    # 根据连接和运行状态刷新顶部标题
+    # 同步输入状态和页脚，连接参数仅在详细模式中展示。
     def _update_header(self, state: str) -> None:
-        try:
-            status = self.query_one("#state", Label)
-        except NoMatches:
+        prompt = self._prompt()
+        if prompt is None:
             return
-        session = Text(self._session_id or "", style="dim")
-        self.query_one("#session", Label).update(session)
-        color = {
-            "ready": "green",
-            "running": "yellow",
-            "disconnected": "red",
-            "connecting": "dim",
-        }.get(state, "dim")
-        status.update(Text(f"  {state}", style=color))
+        ready_hint = "输入消息…" if self.query_one("#banner").display else "继续提问…"
+        label, color, hint = {
+            "ready": ("就绪", SUCCESS, ready_hint),
+            "running": ("执行中", ACCENT, "正在处理…"),
+            "disconnected": ("已断开", ERROR, "连接已断开"),
+            "connecting": ("连接中", MUTED, "正在连接…"),
+        }[state]
+        prompt.disabled = state != "ready"
+        if hasattr(prompt, "placeholder"):
+            prompt.placeholder = "  " + hint
+        if not prompt.disabled and not self._pending_permission_blocks:
+            prompt.focus()
+        self.query_one("#state", Label).update(Text.assemble(("   ● ", color), label))
+        self.query_one("#connection", Static).update(Text(
+            f"{self._host}:{self._port}  {self._session_id or ''}",
+            no_wrap=True, overflow="ellipsis",
+        ))
 
     # 管理 SocketClient 生命周期：连接、订阅事件、断线重连
     async def _socket_loop(self) -> None:
@@ -857,6 +1028,7 @@ class MiniTuiApp(App[None]):
                         "llm.token",
                         "llm.progress",
                         "llm.usage",
+                        "llm.model_selected",
                         "log.*",
                         "permission.*",
                         "context.*",
@@ -871,32 +1043,30 @@ class MiniTuiApp(App[None]):
                 created = await client.send_command("session.create", {"mode": "chat"})
                 self._session_id = str(created["session_id"])
                 log.info("session created session_id=%s", self._session_id)
-                prompt = self._prompt()
-                if prompt is not None:
-                    prompt.disabled = False
-                    prompt.read_only = False
-                    prompt.border_title = "type a message — enter to send, ⌘/⇧/⌥+enter for newline"
-                    prompt.focus()
                 self._update_header("ready")
                 await loop_task
             except IpcError as e:
-                status.update(Text(f"  subscribe error: {e}", style="red"))
+                status.update(Text(f"  订阅失败  {e}", ERROR))
             finally:
                 if not loop_task.done():
                     loop_task.cancel()
                 self._client = None
                 self._session_id = None
+                self._last_session_run_id = None
+                self._busy = False
                 self._pending_goal = None
-                prompt = self._prompt()
-                if prompt is not None:
-                    prompt.disabled = True
-                    prompt.read_only = False
-                    prompt.border_title = "disconnected, retrying..."
+                for pending in self._pending_permission_blocks.values():
+                    pending.display = True
+                    pending._resolve("连接已断开")
+                self._pending_permission_blocks.clear()
+                self.screen.remove_class("approval")
+                self.query(PermissionSelect).remove()
                 for block in self._llm_blocks.values():
                     block.finalize_markdown()
                 self._llm_blocks.clear()
                 self._usage_by_run.clear()
-                self._usage_line.display = False
+                self._usage_run_id = None
+                self._clear_usage()
                 await client.close()
 
             self._update_header("disconnected")
@@ -916,6 +1086,11 @@ class MiniTuiApp(App[None]):
         if t.startswith("session.") and event.get("session_id") != self._session_id:
             return
         run_id = event.get("run_id", "")
+
+        if t == "llm.model_selected":
+            if run_id not in self._subagent_run_ids:
+                self._model.update(_model_label(event["model"]))
+            return
 
         if t == "llm.token":
             token = event.get("token", "")
@@ -946,85 +1121,58 @@ class MiniTuiApp(App[None]):
             self._pending_goal = None
 
         if t == "session.waiting_for_input":
+            self._last_session_run_id = event.get("last_run_id")
             self._busy = False
-            prompt = self._prompt()
-            if prompt is not None:
-                prompt.disabled = False
-                prompt.read_only = False
-                prompt.border_title = "type a message — enter to send, ⌘/⇧/⌥+enter for newline"
-                prompt.focus()
             self._update_header("ready")
 
         elif t == "session.closed":
             self._busy = False
-            prompt = self._prompt()
-            if prompt is not None:
-                prompt.disabled = True
-                prompt.read_only = False
-                prompt.border_title = "session closed"
             self._update_header("disconnected")
 
         elif t == "run.started":
-            self._usage_line.display = False
-            goal = event.get("goal", "")
-            header = Text.assemble(("run  ", "dim"), (run_id, "cyan"))
+            if self._usage_run_id not in self._usage_by_run:
+                self._clear_usage()
+            usage = self._usage_by_run[run_id]
+            usage.started_at = event.get("ts", "")
+            self._append(Static(Text(f"run  {run_id}"), classes="diagnostic"))
+            goal = usage.command or event.get("goal", "")
             # 本地问题已在输入时展示，回放和其他任务仍需要目标预览。
             if goal == self._pending_goal:
                 self._pending_goal = None
             elif goal:
-                header.append("  " + _preview(goal, 96), "dim")
-            self._append(Static(header, classes="run-header"))
+                header = Text.assemble(("❯ ", ACCENT), (_preview(goal, 96), "bold"))
+                self._append(Static(header, classes="run-header"))
 
         elif t == "skill.invoked":
-            skill_name = event.get("skill_name", "")
-            arguments = event.get("arguments", "")
-            args_preview = _preview(arguments, 80) if arguments else ""
-            args_part = f"  [dim]{args_preview}[/dim]" if args_preview else ""
-            self._append(Static(
-                f"[bold cyan]/{skill_name}[/bold cyan]{args_part}",
-                classes="log-line",
-            ))
+            # run.started 的目标是展开后的模板，对话里只回显原命令。
+            name = event.get("skill_name", "")
+            args = event.get("arguments", "")
+            self._usage_by_run[run_id].command = f"/{name} {args}".rstrip()
 
         elif t == "subagent.started":
             description = event.get("description", "")
             self._subagent_run_ids[run_id] = description
             self._subagent_start_times[run_id] = time.monotonic()
-            short_id = run_id[:8] if len(run_id) >= 8 else run_id
-            self._append(Static(
-                f"[dim]┌─[/dim] [cyan]{_preview(description, 72)}[/cyan]  [dim]{short_id}[/dim]",
-                classes="log-line",
-            ))
+            line = Text.assemble(("┌─ ", MUTED), _preview(description, 72))
+            self._append(Static(line, classes="log-line"))
 
         elif t == "subagent.finished":
             status = event.get("status", "")
             description = self._subagent_run_ids.pop(run_id, event.get("description", ""))
             start = self._subagent_start_times.pop(run_id, None)
-            elapsed = f"  [dim]{time.monotonic() - start:.1f}s[/dim]" if start is not None else ""
-            desc_part = f"[cyan]{_preview(description, 72)}[/cyan]{elapsed}"
-            if status == "success":
-                self._append(Static(
-                    f"[dim]└─[/dim] [bold green]✓[/bold green] {desc_part}",
-                    classes="log-line",
-                ))
-            elif status == "blocked":
-                self._append(Static(
-                    f"[dim]└─[/dim] [bold yellow]⚠ blocked[/bold yellow] {desc_part}",
-                    classes="log-line",
-                ))
-            else:
-                self._append(Static(
-                    f"[dim]└─[/dim] [bold red]✗[/bold red] {desc_part}",
-                    classes="log-line",
-                ))
+            mark, color = {"success": ("✓", SUCCESS), "blocked": ("⚠ 受阻", WARNING)}.get(
+                status, ("✗ 失败", ERROR)
+            )
+            line = Text.assemble(("└─ ", MUTED), (mark, color), " " + _preview(description, 72))
+            if start is not None:
+                line.append(f"  {time.monotonic() - start:.1f}s", MUTED)
+            self._append(Static(line, classes="log-line"))
 
         elif t == "step.started":
             if run_id in self._subagent_run_ids:
                 return
             step = event.get("step", "")
-            self._append(Static(
-                f"[dim]step {step}[/dim]",
-                classes="step-divider",
-            ))
+            self._append(Static(Text(f"step {step}"), classes="diagnostic"))
 
         elif t == "tool.call_started":
             tool_use_id = str(event.get("tool_use_id", ""))
@@ -1033,6 +1181,8 @@ class MiniTuiApp(App[None]):
             tc_block = ToolCallBlock(tool_name, params)
             if run_id in self._subagent_run_ids:
                 tc_block.styles.padding = (0, 2, 0, 6)
+            else:
+                self._usage_by_run[run_id].tools += 1
             self._pending_tool_blocks[tool_use_id] = tc_block
             self._append(tc_block)
 
@@ -1053,26 +1203,28 @@ class MiniTuiApp(App[None]):
                 tc_done.set_result(error_msg, elapsed_ms, is_error=True)
 
         elif t == "run.finished":
-            self._usage_by_run.pop(run_id, None)
+            usage = self._usage_by_run.pop(run_id, _RunUsage())
             status = event.get("status", "")
-            steps = event.get("steps", 0)
-            reason = event.get("reason") or ""
             if status == "success":
-                self._append(Static(
-                    f"[bold green]✓ completed[/bold green]  [dim]{steps} steps[/dim]",
-                    classes="run-ok",
-                ))
-            elif status == "blocked":
-                self._append(Static(
-                    f"[bold yellow]⚠ blocked[/bold yellow]  [dim]{steps} steps[/dim]",
-                    classes="run-blocked",
-                ))
+                summary = Text.assemble(("✓ ", SUCCESS), "完成")
+                if usage.tools:
+                    summary.append(f"  ·  {usage.tools} 次工具调用")
+                # 使用任务时间戳，回放时也能显示原耗时。
+                try:
+                    duration = datetime.fromisoformat(event.get("ts", "")) - datetime.fromisoformat(
+                        usage.started_at
+                    )
+                except (ValueError, TypeError):
+                    pass  # 旧记录可能没有可解析的时间戳。
+                else:
+                    summary.append(f"  ·  {duration.total_seconds():.1f}s")
+                self._append(Static(summary, classes="run-ok"))
             else:
-                detail = f"  [dim]{reason}[/dim]" if reason else ""
-                self._append(Static(
-                    f"[bold red]✗ failed[/bold red]{detail}  [dim]{steps} steps[/dim]",
-                    classes="run-err",
-                ))
+                blocked = status == "blocked"
+                summary = Text("⚠ 受阻" if blocked else "✗ 失败", WARNING if blocked else ERROR)
+                if reason := event.get("reason"):
+                    summary.append("  " + reason, TEXT)
+                self._append(Static(summary, classes="run-blocked" if blocked else "run-err"))
 
         elif t == "llm.usage":
             self._update_usage(event)
@@ -1082,10 +1234,10 @@ class MiniTuiApp(App[None]):
             summary = event.get("summary_tokens", 0)
             if run_id in self._usage_by_run:
                 self._usage_by_run[run_id].context_pct = None
-            self._usage_line.display = False
+            if run_id == self._usage_run_id:
+                self._clear_usage()
             self._append(Static(
-                f"[bold cyan]⚡ Context compacted[/bold cyan]"
-                f"  [dim]original≈{orig} tokens → summary={summary} tokens[/dim]",
+                Text(f"已压缩上下文  ·  {orig} → {summary} tokens", MUTED),
                 classes="log-line",
             ))
 
@@ -1093,56 +1245,34 @@ class MiniTuiApp(App[None]):
             tool_use_id = str(event.get("tool_use_id", ""))
             tool_name = str(event.get("tool_name", ""))
             param_preview = str(event.get("param_preview", ""))
-            try:
-                _focused_repr = repr(self.focused)
-            except Exception:
-                _focused_repr = "?"
-            log.info(
-                "permission.requested tool=%s id=%s  app.focused=%s",
-                tool_name, tool_use_id, _focused_repr,
-            )
+            params = event.get("params") or {}
+            if tool_name == "bash" and params.get("command"):
+                param_preview = "$ " + str(params["command"])
             perm_block = PermissionBlock(tool_use_id, tool_name, param_preview)
+            perm_block.display = not self._pending_permission_blocks
             self._pending_permission_blocks[tool_use_id] = perm_block
-            prompt = self._prompt()
-            if prompt is not None:
-                prompt.disabled = True
-                prompt.border_title = "permission required"
             self._append(perm_block)
-            select = PermissionSelect(tool_use_id)
-            self._mount_permission_select(select)
-            log.debug("PermissionSelect mounted before #prompt  pending=%d", len(self._pending_permission_blocks))
+            if perm_block.display:
+                self._show_permission()
 
-        elif t == "permission.denied":
-            # 处理超时或断连等非用户交互触发的 deny（用户主动 deny 已由 on_permission_select_decided 处理）
-            tool_use_id = str(event.get("tool_use_id", ""))
-            decision = str(event.get("decision", "denied"))
-            if tool_use_id in self._pending_permission_blocks:
-                perm_block = self._pending_permission_blocks.pop(tool_use_id)
-                perm_block._resolve(decision)
-                try:
-                    select = self.query_one(PermissionSelect)
-                    select.remove()
-                except Exception:
-                    pass
-                if not self._pending_permission_blocks:
-                    p = self._prompt()
-                    if p is not None:
-                        p.disabled = False
-                        p.read_only = False
-                        p.border_title = "type a message — enter to send, ⌘/⇧/⌥+enter for newline"
-                        p.focus()
+        elif t in ("permission.granted", "permission.denied"):
+            # 超时或其他客户端已处理的请求也共用相同的界面恢复逻辑。
+            self._finish_permission(str(event["tool_use_id"]), str(event.get("decision", "denied")))
 
         elif t == "log.line":
             level = event.get("level", "INFO")
-            color = "bold red" if level == "ERROR" else ("yellow" if level == "WARNING" else "dim")
-            self._append(Static(
-                f"[{color}]{level}[/{color}]  "
-                f"[dim]{event.get('source', '')}[/dim]  {event.get('message', '')}",
-                classes="log-line",
-            ))
+            color = {"ERROR": ERROR, "WARNING": WARNING}.get(level, MUTED)
+            line = Text.assemble(
+                (level, color), ("  " + event.get("source", ""), MUTED),
+                "  " + event.get("message", ""),
+            )
+            classes = "log-line warning" if level in ("ERROR", "WARNING") else "diagnostic"
+            self._append(Static(line, classes=classes))
 
 
 # TUI 入口：读取配置并启动 MiniTuiApp
 def run(config: MiniConfig, replay_run_id: str | None = None) -> None:
-    app = MiniTuiApp(config.host, config.port, replay_run_id=replay_run_id)
+    app = MiniTuiApp(
+        config.host, config.port, replay_run_id=replay_run_id, model=config.llm.default_model
+    )
     app.run()
