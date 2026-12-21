@@ -138,9 +138,9 @@ class CoreApp:
         )
         if self._permission_manager is None:
             logger.error("permission.respond: PermissionManager not initialized")
-            return PermissionRespondResult()
-        self._permission_manager.respond(cmd.tool_use_id, cmd.decision)
-        return PermissionRespondResult()
+            return PermissionRespondResult(ok=False)
+        accepted = self._permission_manager.respond(cmd.tool_use_id, cmd.decision)
+        return PermissionRespondResult(ok=accepted)
 
     # 手动压缩 session thread，将摘要持久化写入 thread.jsonl
     async def _session_compact_handler(self, params: dict[str, Any]) -> SessionCompactResult:

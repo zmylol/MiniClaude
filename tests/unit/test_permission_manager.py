@@ -85,6 +85,30 @@ async def test_check_and_wait_ask_emits_event_and_waits() -> None:
     assert emitted[0]["tool_name"] == "bash"
 
 
+# 功能：响应审批时返回请求是否仍然有效，便于客户端收敛过期审批卡。
+# 设计：先确认有效请求，再重复响应和响应未知编号，分别核对 True 与 False。
+async def test_respond_reports_pending_lifecycle() -> None:
+    manager = _make_manager()
+    waiting = asyncio.Event()
+
+    async def emitter(event: dict[str, Any]) -> None:
+        waiting.set()
+
+    task = asyncio.create_task(manager.check_and_wait(
+        tool_use_id="respond-id",
+        tool_name="bash",
+        params={"command": "echo hi"},
+        session_id="s1",
+        event_emitter=emitter,
+    ))
+    await asyncio.wait_for(waiting.wait(), 1)
+
+    assert manager.respond("respond-id", "allow_once") is True
+    assert manager.respond("respond-id", "allow_once") is False
+    assert await task == (True, "allow_once")
+    assert manager.respond("unknown-id", "allow_once") is False
+
+
 # 功能：验证 respond("deny_once") 使 check_and_wait 返回 (False, "deny_once")
 # 设计：用户拒绝时工具不应执行，确认 False 返回值而不是异常
 async def test_check_and_wait_deny_once_returns_false() -> None:

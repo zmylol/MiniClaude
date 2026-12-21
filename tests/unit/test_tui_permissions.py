@@ -87,6 +87,25 @@ async def test_approval_send_failure_allows_retry(monkeypatch):
         assert "已拒绝" in app.query_one(PermissionBlock).query_one(Static).render().plain
 
 
+# 功能：核心确认审批已失效时，TUI 应结束等待状态并恢复审批队列。
+# 设计：RPC 返回 ok=False 且不再发送最终事件，模拟核心已清理 pending 请求的竞态。
+async def test_stale_permission_response_does_not_leave_tui_waiting(monkeypatch):
+    app = MiniTuiApp("127.0.0.1", 0)
+    monkeypatch.setattr(app, "_socket_loop", AsyncMock())
+    app._client = AsyncMock()
+    app._client.send_command.return_value = {"ok": False, "reason": "unknown_tool_use_id"}
+    async with app.run_test() as pilot:
+        app._handle_event(REQUEST)
+        await pilot.pause()
+        await pilot.press("y")
+        await pilot.pause()
+
+        block = app.query_one(PermissionBlock)
+        assert "审批已取消" in block.query_one(Static).render().plain
+        assert not app.query(PermissionSelect)
+        assert not app.screen.has_class("approval")
+
+
 # 功能：窄屏显示审批原因、范围和实际目录，通过快捷键仅授权当前会话。
 # 设计：在带 Rich 标记的请求中检查纯文本和选项区域，核对发送给核心的决策。
 async def test_tui_scoped_approval(monkeypatch):

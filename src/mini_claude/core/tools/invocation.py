@@ -106,12 +106,27 @@ async def invoke_tool(
     if permission_manager is not None:
         approved = permission_manager.assessment(tool_call.name, params, session_id)
         requested = False
+        terminal_sent = False
 
         # 将审批请求关联到本次运行。
         async def _emit_permission(raw: dict[str, Any]) -> None:
             nonlocal requested
             requested = True
             await bus.publish(PermissionRequestedEvent(**raw, run_id=run_id))
+
+        # 终态事件必须在取消传播前送入事件总线，避免客户端永久保留审批卡。
+        async def _publish_terminal(event: PermissionGrantedEvent | PermissionDeniedEvent) -> None:
+            nonlocal terminal_sent
+            if terminal_sent:
+                return
+            task = asyncio.create_task(bus.publish(event))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                terminal_sent = True
+                raise
+            terminal_sent = True
 
         try:
             allowed, decision = await permission_manager.check_and_wait(
@@ -123,38 +138,45 @@ async def invoke_tool(
             )
         except asyncio.CancelledError:
             # 外层取消也要关闭已发出的审批卡，避免后续请求一直排队。
-            if requested:
-                await bus.publish(PermissionDeniedEvent(
+            if requested and not terminal_sent:
+                await _publish_terminal(PermissionDeniedEvent(
                     run_id=run_id, tool_use_id=tool_call.id, decision="cancelled", ts=_now(),
                 ))
             raise
-        if allowed:
-            if decision not in ("auto_allow",):
-                await bus.publish(
-                    PermissionGrantedEvent(
-                        run_id=run_id,
-                        tool_use_id=tool_call.id,
-                        decision=decision,
-                        ts=_now(),
+        try:
+            if allowed:
+                if decision not in ("auto_allow",):
+                    await _publish_terminal(
+                        PermissionGrantedEvent(
+                            run_id=run_id,
+                            tool_use_id=tool_call.id,
+                            decision=decision,
+                            ts=_now(),
+                        )
                     )
-                )
-        else:
-            if decision != "auto_deny":
-                await bus.publish(
-                    PermissionDeniedEvent(
-                        run_id=run_id,
-                        tool_use_id=tool_call.id,
-                        decision=decision,
-                        ts=_now(),
+            else:
+                if decision != "auto_deny":
+                    await _publish_terminal(
+                        PermissionDeniedEvent(
+                            run_id=run_id,
+                            tool_use_id=tool_call.id,
+                            decision=decision,
+                            ts=_now(),
+                        )
                     )
+                return await _fail(
+                    bus, run_id, tool_call,
+                    "permission_denied",
+                    "Permission denied by user. You may not execute this command. "
+                    "Try an alternative approach or ask the user what to do.",
+                    elapsed(),
                 )
-            return await _fail(
-                bus, run_id, tool_call,
-                "permission_denied",
-                "Permission denied by user. You may not execute this command. "
-                "Try an alternative approach or ask the user what to do.",
-                elapsed(),
-            )
+        except asyncio.CancelledError:
+            if requested and not terminal_sent:
+                await _publish_terminal(PermissionDeniedEvent(
+                    run_id=run_id, tool_use_id=tool_call.id, decision="cancelled", ts=_now(),
+                ))
+            raise
 
     attempt = 1
     while True:

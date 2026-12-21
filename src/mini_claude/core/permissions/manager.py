@@ -189,14 +189,17 @@ class PermissionManager:
             self._grants = grants
         return raw != "always_deny", raw
 
-    # 处理客户端返回的审批决策，resolve 对应 Future
-    def respond(self, tool_use_id: str, decision: str) -> None:
+    # 处理客户端返回的审批决策，返回请求是否仍然有效
+    def respond(self, tool_use_id: str, decision: str) -> bool:
         req = self._pending.get(tool_use_id)
         if req is None:
             logger.warning("permission.respond: unknown tool_use_id=%s", tool_use_id)
-            return
+            return False
         if req.future is not None and not req.future.done():
             req.future.set_result(decision)
+            return True
+        logger.warning("permission.respond: completed tool_use_id=%s", tool_use_id)
+        return False
 
     # 客户端断连时拒绝该 session 所有待审批请求，防止 Future 永久挂起
     def cancel_session(self, session_id: str, reason: str = "client_disconnected") -> None:

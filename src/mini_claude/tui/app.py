@@ -871,10 +871,16 @@ class MiniTuiApp(App[None]):
         try:
             if self._client is None:
                 raise RuntimeError("连接已断开")
-            await self._client.send_command(
+            result = await self._client.send_command(
                 "permission.respond",
                 {"tool_use_id": msg.tool_use_id, "decision": msg.decision},
             )
+            if (
+                isinstance(result, dict)
+                and result.get("ok", True) is False
+                and msg.tool_use_id in self._pending_permission_blocks
+            ):
+                self._finish_permission(msg.tool_use_id, "cancelled")
         except (IpcError, RuntimeError, OSError) as e:
             if msg.tool_use_id in self._pending_permission_blocks:
                 msg.widget.waiting = False

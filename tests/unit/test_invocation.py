@@ -113,6 +113,54 @@ async def test_cancel_pending_approval(requested: bool, monkeypatch: pytest.Monk
     assert denied == ([("r", "t1", "cancelled")] if requested else [])
 
 
+# 功能：审批结果准备返回后若调用任务立即被取消，也要发布唯一的取消终态事件。
+# 设计：在 check_and_wait 返回后安排取消，并让 granted 事件处理器让出控制权，复现终态事件发布窗口。
+async def test_cancel_after_permission_response_still_emits_terminal_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = ToolRegistry()
+    registry.register(_EchoTool())
+    manager = PermissionManager()
+    bus = EventBus()
+    events: list[BaseModel] = []
+    task_holder: dict[str, asyncio.Task[ToolResult]] = {}
+
+    async def collect(event: BaseModel) -> None:
+        if getattr(event, "type", "") == "permission.granted":
+            await asyncio.sleep(0)
+        events.append(event)
+
+    async def check_and_wait(**kwargs: object) -> tuple[bool, str]:
+        await kwargs["event_emitter"]({
+            "type": "permission.requested",
+            "tool_use_id": "t1",
+            "tool_name": "echo",
+            "params": {"msg": "hi"},
+            "param_preview": "hi",
+            "session_id": "s",
+            "ts": "now",
+        })
+        asyncio.get_running_loop().call_soon(task_holder["task"].cancel)
+        return True, "allow_once"
+
+    monkeypatch.setattr(manager, "check_and_wait", check_and_wait)
+    bus.subscribe(collect)
+    task = asyncio.create_task(
+        invoke_tool(registry, _call("echo", {"msg": "hi"}), bus, "r", permission_manager=manager)
+    )
+    task_holder["task"] = task
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    terminal = [
+        event for event in events if getattr(event, "type", "") in
+        {"permission.granted", "permission.denied"}
+    ]
+    assert len(terminal) == 1
+    assert (terminal[0].type, terminal[0].decision) == ("permission.granted", "allow_once")
+
+
 # 功能：审批期间工作目录别名发生变化时仍在原先确认的真实目录执行。
 # 设计：在收到审批请求后将目录链接改指向工作区内另一个目录，再核对子进程实际路径。
 async def test_bash_cwd_pinned_before_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
