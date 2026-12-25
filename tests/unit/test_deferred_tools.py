@@ -17,6 +17,7 @@ from mini_claude.core.permissions.policy import PermissionDecision, evaluate
 from mini_claude.core.runner import AgentRunner
 from mini_claude.core.session.store import SessionStore
 from mini_claude.core.task.manager import TaskManager
+from mini_claude.core.tools.builtin import SearchToolsTool
 from mini_claude.core.tools.invocation import invoke_tool
 from mini_claude.core.tools.registry import ToolRegistry
 
@@ -24,9 +25,11 @@ from mini_claude.core.tools.registry import ToolRegistry
 # 用两个同前缀工具检查精确搜索、描述匹配和白名单隔离。
 def _registry(
     tmp_path: Path, model: str = "deepseek-flash", allowed: list[str] | None = None,
+    *, max_steps: int = 3,
 ) -> ToolRegistry:
     config = MiniConfig()
     config.llm.default_model = model
+    config.agent.max_steps = max_steps
     manager = Mock(spec=McpServerManager)
     client = AsyncMock(spec=McpClient)
     manager.get_tools.return_value = [
@@ -41,8 +44,9 @@ def _registry(
 @pytest.mark.parametrize(("model", "allowed"), [
     ("deepseek-v4-pro", None), ("claude-sonnet-4-6", None),
     ("deepseek-flash", ["read_file"]), ("deepseek-flash", ["web__open"]),
+    ("deepseek-flash", ["read_file", "search_tools"]),
 ])
-# 功能：其他模型和未开放搜索的技能保持原有工具集。
+# 功能：其他模型、没有 MCP 工具或未开放搜索的技能保持原有工具集。
 # 设计：限制技能仅允许一个工具，验证既不增加搜索入口也不隐藏该工具。
 def test_eager_tools(tmp_path: Path, model: str, allowed: list[str] | None) -> None:
     schemas = _registry(tmp_path, model, allowed).tool_schemas()
@@ -50,9 +54,28 @@ def test_eager_tools(tmp_path: Path, model: str, allowed: list[str] | None) -> N
     names = [schema["name"] for schema in schemas]
     assert "search_tools" not in names
     if allowed:
-        assert names == allowed
+        assert names == [name for name in allowed if name != "search_tools"]
     else:
         assert "web__open" in names
+
+
+# 功能：仅剩一次工具机会时，Flash 仍能直接使用 MCP。
+# 设计：两步预算须留一步回答，断言首步工具定义直接可用。
+def test_short_budget_keeps_mcp_available(tmp_path: Path) -> None:
+    schemas = _registry(tmp_path, max_steps=2).tool_schemas()
+    tools = {s["name"]: s for s in schemas}
+    assert "defer_loading" not in tools["web__open"]
+    assert "search_tools" not in tools
+
+
+# 功能：宽泛的搜索最多加载五个工具，精确名称可命中目录末尾。
+# 设计：同一个前缀匹配六个工具，分别查询前缀与最后一个完整名称。
+async def test_search_limits_broad_queries() -> None:
+    tool = SearchToolsTool({f"demo__tool{i}": "Demo" for i in range(6)})
+    broad = await tool.invoke({"query": "demo"})
+    exact = await tool.invoke({"query": "demo__tool5"})
+    assert len(broad.content_blocks or []) == 5
+    assert exact.content_blocks == [{"type": "tool_reference", "tool_name": "demo__tool5"}]
 
 
 # 功能：搜索只暴露技能允许的 MCP 工具，搜索权限不传递给工具本身。
