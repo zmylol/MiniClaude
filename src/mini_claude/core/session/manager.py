@@ -110,7 +110,10 @@ class SessionManager:
                 skill = self._skill_loader.resolve(skill_name)
                 if skill is not None:
                     goal = self._skill_loader.render_prompt(skill, arguments)
-                    system_prompt_override = skill.system_prompt_template
+                    # 原始参数已在用户消息中，系统提示仅引用它，避免提升用户输入的指令权限。
+                    system_prompt_override = self._skill_loader.render_prompt(
+                        skill, "本轮用户消息中斜杠命令后的参数" if arguments else "",
+                    )
                     tool_whitelist = skill.allowed_tools or None
                     await self._bus.publish(
                         SkillInvokedEvent(
