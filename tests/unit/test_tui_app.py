@@ -373,6 +373,145 @@ def test_run_finished_success_shows_completed() -> None:
     assert _content(appended[-1]).plain == "✓ 完成  ·  2 次工具调用  ·  4.2s"
 
 
+# 功能：中途订阅或回放时，子任务耗时以事件记录的起止时间为准。
+# 设计：连续投递相隔 105 秒的起止事件，排除按客户端收到消息的间隔计时。
+def test_subagent_elapsed_uses_event_timestamps() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    appended: list[Widget] = []
+    app._append = appended.append  # type: ignore[method-assign]
+    app._handle_event(dict(type="subagent.started", run_id="child", ts="2026-02-02T01:00:00Z"))
+    app._handle_event(dict(type="subagent.finished", run_id="child", status="success",
+                           ts="2026-02-02T01:01:45Z"))
+    assert _content(appended[0]).plain.endswith("105.0s")
+
+
+# 功能：每个子智能体只占一行，主任务仍显示正文和工具计数。
+# 设计：交错投递父工具、嵌套子任务及不同终态，检查原行更新且详细模式也不暴露子任务内容。
+async def test_subagent_activity_updates_one_line_per_run() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test() as pilot:
+            await pilot.press("ctrl+o")
+            spawn = dict(run_id="main", tool_name="spawn_agent", tool_use_id="spawn")
+            app._handle_event(dict(type="tool.call_started", params={"prompt": "内部任务"}, **spawn))
+            app._handle_event(dict(type="subagent.started", run_id="a", parent_run_id="main",
+                                   description="检查\n依赖"))
+            app._handle_event(dict(type="tool.call_finished", output="内部编号", **spawn))
+            app._handle_event(dict(type="subagent.started", run_id="b", parent_run_id="a"))
+            app._handle_event(dict(type="llm.token", run_id="main", token="主"))
+            for event in [
+                dict(type="llm.token", token="子任务回复"),
+                dict(type="run.progress", message="子任务推送"),
+                dict(type="log.line", level="WARNING", message="内部日志"),
+                dict(type="step.started", step=1),
+                dict(type="tool.call_started", tool_name="bash", tool_use_id="tool"),
+                dict(type="tool.call_finished", tool_name="bash", tool_use_id="tool", output="结果"),
+            ]:
+                app._handle_event(dict(event, run_id="a"))
+            app._handle_event(dict(type="llm.token", run_id="b", token="嵌套回复"))
+            app._handle_event(dict(type="llm.token", run_id="main", token="任务"))
+            await pilot.pause()
+            first, second = app.query("#log-view .log-line")
+            assert "检查 依赖 智能体运行中" in first.render().plain
+            assert "子智能体运行中" in second.render().plain
+            assert not app.query(".diagnostic, .run-progress, ToolCallBlock")
+            assert [block._text for block in app.query(LLMStreamBlock)] == ["主任务"]
+            app._handle_event(dict(type="subagent.finished", run_id="b", status="blocked"))
+            assert "受阻" in second.render().plain and "运行中" in first.render().plain
+            app._handle_event(dict(type="subagent.finished", run_id="a", status="success"))
+            result = dict(run_id="main", tool_name="agent_result", tool_use_id="result")
+            app._handle_event(dict(type="tool.call_started", **result))
+            app._handle_event(dict(type="tool.call_finished", output="子任务回复", **result))
+            app._handle_event(dict(type="run.finished", run_id="main", status="success"))
+            await pilot.pause()
+            assert "已完成" in first.render().plain and "运行中" not in first.render().plain
+            assert list(app.query("#log-view .log-line")) == [first, second]
+            assert not app.query(ToolCallBlock)
+            assert "2 次工具调用" in app.query_one(".run-ok").render().plain
+
+
+# 功能：启动子智能体的审批卡展示完整参数，审批结束后只保留简短描述。
+# 设计：用截断的预览和较长的提示词核对卡片两种状态，覆盖角色和后台执行选项。
+async def test_spawn_approval_shows_full_parameters_only_while_pending() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test() as pilot:
+            params = dict(description="检查\n依赖", prompt="只读检查" * 30 + "[red]完整末尾",
+                          subagent_type="reviewer", run_in_background=True)
+            app._handle_event(dict(type="permission.requested", tool_name="spawn_agent",
+                                   tool_use_id="spawn", params=params, param_preview="预览…"))
+            await pilot.pause()
+            row = app.query_one("PermissionBlock.pending Static")
+            pending = row.render().plain
+            assert params["prompt"] in pending
+            assert '"subagent_type": "reviewer"' in pending and '"run_in_background": true' in pending
+            app._handle_event(dict(type="permission.granted", tool_use_id="spawn", decision="allow_once"))
+            await pilot.pause()
+            summary = row.render().plain
+            assert "检查 依赖" in summary and "\n" not in summary and "完整末尾" not in summary
+
+
+# 功能：子智能体内部工具隐藏后，人工审批仍能显示完整命令、响应按键并关闭。
+# 设计：通过真实审批键盘交互拒绝子任务命令，确认只有审批卡显示该命令。
+async def test_subagent_manual_approval_still_interactive() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    app._client = AsyncMock()
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test() as pilot:
+            app._handle_event(dict(type="subagent.started", run_id="child", description="清理"))
+            command = "echo begin\n" * 20 + "rm x"
+            tool = dict(run_id="child", tool_use_id="x", tool_name="bash", params={"command": command})
+            app._handle_event(dict(type="tool.call_started", **tool))
+            app._handle_event(dict(type="permission.requested", **tool))
+            await pilot.pause()
+            assert not app.query(ToolCallBlock)
+            row = app.query_one("PermissionBlock.pending Static")
+            assert "$ " + command in row.render().plain
+            await pilot.press("n")
+            app._client.send_command.assert_awaited_once_with(
+                "permission.respond", {"tool_use_id": "x", "decision": "deny_once"}
+            )
+            app._handle_event(dict(type="permission.denied", run_id="child", tool_use_id="x",
+                                   decision="deny_once"))
+            await pilot.pause()
+            assert not app.query("PermissionSelect")
+            summary = row.render().plain
+            assert "已拒绝" in summary and "\n" not in summary and "echo begin" not in summary
+            app._handle_event(dict(type="permission.requested", run_id="child", tool_use_id="write",
+                                   tool_name="write_file", param_preview="path='report.txt'",
+                                   params={"path": "report.txt", "content": "覆盖正文"}))
+            await pilot.pause()
+            pending = app.query_one("PermissionBlock.pending Static")
+            assert "覆盖正文" in pending.render().plain
+            app._handle_event(dict(type="permission.denied", run_id="child", tool_use_id="write",
+                                   decision="deny_once"))
+            assert "覆盖正文" not in pending.render().plain
+
+
+# 功能：长描述只占一行，窗口变窄时也能看清运行和失败状态。
+# 设计：缩小真实窗口并回放失败事件，确认重复的父工具错误不会泄露子任务结果。
+async def test_subagent_status_fits_narrow_terminal() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test() as pilot:
+            app._handle_event(dict(type="subagent.started", run_id="c", description="核对结果" * 20))
+            await pilot.resize_terminal(40, 14)
+            await pilot.pause()
+            row = app.query_one(".log-line")
+            assert row.size.height == 1 and "智能体运行中" in row.render().plain
+            app._handle_event(dict(type="subagent.finished", run_id="c", status="failed"))
+            for error in ("tool_error", "timeout"):
+                app._handle_event(dict(type="tool.call_failed", tool_name="spawn_agent",
+                                       run_id="main", error_class=error, error_message="内部正文"))
+            await pilot.pause()
+            assert list(app.query(".log-line")) == [row]
+            assert row.size.height == 1 and "失败" in row.render().plain
+            app._handle_event(dict(type="tool.call_failed", tool_name="spawn_agent",
+                                   run_id="main", error_class="schema_error"))
+            await pilot.pause()
+            assert "启动子智能体失败" in list(app.query(".log-line"))[-1].render().plain
+
+
 # 功能：主任务和子任务受阻时分别显示黄色受阻状态
 # 设计：直接投递两类结束事件，防止受阻被显示为已完成或执行失败
 def test_blocked_run_and_subagent_show_blocked() -> None:

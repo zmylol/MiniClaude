@@ -98,6 +98,53 @@ class LLMStreamBlock(Static):
             self.update(Markdown(self._text, code_theme="monokai"))
 
 
+class SubagentStatus(Static):
+    DEFAULT_CSS = "SubagentStatus { height: 1; }"
+
+    # 每个子任务只挂载一行，回放时也能直接显示终态。
+    def __init__(self, description: str, status: str = "running", *, started_at: str = "") -> None:
+        self._line = Text()
+        super().__init__(self._line, classes="log-line")
+        self._description = " ".join(description.split())
+        self._started_at = started_at
+        self._received_at = time.monotonic()
+        self._status = status
+        self._elapsed = ""
+        self._redraw()
+
+    # 优先按事件时间计算完整耗时，旧记录缺少时间戳时才用接收间隔。
+    def finish(self, status: str, finished_at: str = "") -> None:
+        self._status = status
+        if status != "disconnected":
+            try:
+                start = datetime.fromisoformat(self._started_at)
+                elapsed = (datetime.fromisoformat(finished_at) - start).total_seconds()
+            except (ValueError, TypeError):
+                elapsed = time.monotonic() - self._received_at
+            self._elapsed = f"  {elapsed:.1f}s"
+        self._redraw()
+
+    # 终端变窄时只截短任务描述，给状态和耗时留出空间。
+    def on_resize(self) -> None:
+        self._redraw()
+
+    # 任务描述由模型提供，按纯文本显示。
+    def _redraw(self) -> None:
+        mark, label, color = {
+            "running": ("● ", "运行中", ACCENT), "success": ("✓ ", "已完成", SUCCESS),
+            "blocked": ("⚠ ", "受阻", WARNING), "disconnected": ("· ", "连接已断开", MUTED),
+        }.get(self._status, ("✗ ", "失败", ERROR))
+        name = Text(self._description)
+        suffix = (" 智能体" if name else "子智能体") + label
+        available = (self.size.width or 72) - Text(mark + suffix + self._elapsed).cell_len
+        name.truncate(max(3, available), overflow="ellipsis")
+        self._line.plain = ""
+        self._line.append(mark, color).append(name).append(suffix, color)
+        self._line.append(self._elapsed, MUTED)
+        if self.is_mounted:
+            self.update(self._line)
+
+
 class ToolCallBlock(Widget):
     """可折叠的工具调用块：折叠时显示摘要，点击后展开完整 params 和 output。"""
 
@@ -115,7 +162,6 @@ class ToolCallBlock(Widget):
         "list_dir": ("List", "path"),
         "bash": ("Bash", "command"),
         "read_window": ("Window", "app"),
-        "spawn_agent": ("Agent", "description"),
     }
 
     # 初始化工具调用信息
@@ -687,8 +733,7 @@ class MiniTuiApp(App[None]):
         self._usage_run_id: str | None = None
         self._usage_by_run: dict[str, _RunUsage] = defaultdict(_RunUsage)
         self._slash_items: list[tuple[str, str]] = []
-        self._subagent_run_ids: dict[str, str] = {}  # child run_id -> description
-        self._subagent_start_times: dict[str, float] = {}  # child run_id -> start time
+        self._subagents: dict[str, SubagentStatus] = {}
 
     # 固定项目名称、输入区和状态栏，只有对话正文参与滚动。
     def compose(self) -> ComposeResult:
@@ -961,8 +1006,6 @@ class MiniTuiApp(App[None]):
     # 只累计已结算的请求，流式快照覆盖本步估算，窗口占用只取最近一次请求。
     def _update_usage(self, event: dict[str, Any], text: str = "") -> None:
         run_id = event.get("run_id", "")
-        if run_id in self._subagent_run_ids:
-            return
         total = self._usage_by_run[run_id]
         kind = event["type"]
         if kind == "llm.token" and total.window:
@@ -1108,6 +1151,9 @@ class MiniTuiApp(App[None]):
                 for block in self._llm_blocks.values():
                     block.finalize_markdown()
                 self._llm_blocks.clear()
+                for row in self._subagents.values():
+                    row.finish("disconnected")
+                self._subagents.clear()
                 self._usage_by_run.clear()
                 self._usage_run_id = None
                 self._clear_usage()
@@ -1130,10 +1176,13 @@ class MiniTuiApp(App[None]):
         if t.startswith("session.") and event.get("session_id") != self._session_id:
             return
         run_id = event.get("run_id", "")
+        # 子任务只更新自己的状态行。人工审批仍走完整的请求和响应流程。
+        if run_id in self._subagents and t != "subagent.finished":
+            if not t.startswith("permission.") or event.get("decision") == "model_allow":
+                return
 
         if t == "llm.model_selected":
-            if run_id not in self._subagent_run_ids:
-                self._model.update(_model_label(event["model"]))
+            self._model.update(_model_label(event["model"]))
             return
 
         if t == "llm.token":
@@ -1194,39 +1243,30 @@ class MiniTuiApp(App[None]):
             self._usage_by_run[run_id].command = f"/{name} {args}".rstrip()
 
         elif t == "subagent.started":
-            description = event.get("description", "")
-            self._subagent_run_ids[run_id] = description
-            self._subagent_start_times[run_id] = time.monotonic()
-            line = Text.assemble(("┌─ ", MUTED), _preview(description, 72))
-            self._append(Static(line, classes="log-line"))
+            row = SubagentStatus(event.get("description", ""), started_at=event.get("ts", ""))
+            self._subagents[run_id] = row
+            self._append(row)
 
         elif t == "subagent.finished":
             status = event.get("status", "")
-            description = self._subagent_run_ids.pop(run_id, event.get("description", ""))
-            start = self._subagent_start_times.pop(run_id, None)
-            mark, color = {"success": ("✓", SUCCESS), "blocked": ("⚠ 受阻", WARNING)}.get(
-                status, ("✗ 失败", ERROR)
-            )
-            line = Text.assemble(("└─ ", MUTED), (mark, color), " " + _preview(description, 72))
-            if start is not None:
-                line.append(f"  {time.monotonic() - start:.1f}s", MUTED)
-            self._append(Static(line, classes="log-line"))
+            child = self._subagents.pop(run_id, None)
+            if child:
+                child.finish(status, event.get("ts", ""))
+            else:
+                self._append(SubagentStatus(event.get("description", ""), status))
 
         elif t == "step.started":
-            if run_id in self._subagent_run_ids:
-                return
             step = event.get("step", "")
             self._append(Static(Text(f"step {step}"), classes="diagnostic"))
 
         elif t == "tool.call_started":
             tool_use_id = str(event.get("tool_use_id", ""))
             tool_name = str(event.get("tool_name", ""))
+            self._usage_by_run[run_id].tools += 1
+            if tool_name in ("spawn_agent", "agent_result"):
+                return
             params = event.get("params") or {}
             tc_block = ToolCallBlock(tool_name, params)
-            if run_id in self._subagent_run_ids:
-                tc_block.styles.padding = (0, 2, 0, 6)
-            else:
-                self._usage_by_run[run_id].tools += 1
             self._pending_tool_blocks[tool_use_id] = tc_block
             self._append(tc_block)
 
@@ -1239,6 +1279,14 @@ class MiniTuiApp(App[None]):
                 tc_done.set_result(output, elapsed_ms)
 
         elif t == "tool.call_failed":
+            # 子任务失败或前台超时已有终态，只有启动或取结果本身出错时才额外提示。
+            if event.get("tool_name") in ("spawn_agent", "agent_result"):
+                spawn = event["tool_name"] == "spawn_agent"
+                error = event.get("error_class")
+                if error != "tool_error" and not (spawn and error == "timeout"):
+                    action = "启动子智能体" if spawn else "获取子任务结果"
+                    self._append(Static(Text(f"✗ {action}失败", ERROR), classes="log-line"))
+                return
             tool_use_id = str(event.get("tool_use_id", ""))
             elapsed_ms = int(event.get("elapsed_ms") or 0)
             error_msg = str(event.get("error_message") or "")
@@ -1299,10 +1347,18 @@ class MiniTuiApp(App[None]):
                 details.append(f"原因  {event['reason']}")
             if event.get("scope"):
                 details.append(f"范围  {event['scope']}")
+            # 隐藏工具行后，审批时仍展示完整参数，处理后只保留简短摘要。
             if tool_name == "bash" and params.get("command"):
                 param_preview = "$ " + str(params["command"])
                 if params.get("cwd"):
                     details.append(f"目录  {params['cwd']!r}")
+                if run_id in self._subagents:
+                    details.append(param_preview)
+                    param_preview = ""
+            elif params and (tool_name == "spawn_agent" or run_id in self._subagents):
+                details.append(json.dumps(params, ensure_ascii=False, indent=2))
+                if tool_name == "spawn_agent":
+                    param_preview = _preview(" ".join(params.get("description", "").split()), 48)
             perm_block = PermissionBlock(
                 tool_use_id, tool_name, param_preview, event.get("choices"), "\n".join(details),
                 external=external,

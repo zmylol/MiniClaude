@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pydantic import BaseModel
 
 from mini_claude.core.bus.envelope import EventPushEnvelope
+from mini_claude.core.bus.events import SubagentFinishedEvent, SubagentStartedEvent
 from mini_claude.core.trace.record import TraceRecord
 from mini_claude.core.trace.writer import TraceWriter
 
@@ -31,6 +32,7 @@ class _Subscription:
 class IpcEventBroadcaster:
     def __init__(self, trace: TraceWriter | None = None) -> None:
         self._subscriptions: list[_Subscription] = []
+        self._active_subagents: dict[str, bytes] = {}
         self._trace = trace
 
     # 注册一个客户端订阅，返回 subscription_id
@@ -42,6 +44,11 @@ class IpcEventBroadcaster:
     ) -> str:
         sub_id = f"sub-{uuid.uuid4().hex[:8]}"
         sub = _Subscription(sub_id=sub_id, writer=writer, topics=topics, scope=scope)
+        # 新连接需在第一条子任务正文到达前识别其运行编号。
+        if self._matches_topic("subagent.started", topics):
+            for run_id, message in self._active_subagents.items():
+                if self._matches_scope(run_id, scope):
+                    writer.write(message)
         self._subscriptions.append(sub)
         return sub_id
 
@@ -54,6 +61,11 @@ class IpcEventBroadcaster:
         event_dict = event.model_dump()
         event_type: str = event_dict.get("type", "")
         run_id: str | None = event_dict.get("run_id")
+        if isinstance(event, SubagentStartedEvent):
+            envelope = EventPushEnvelope(event=event_dict)
+            self._active_subagents[event.run_id] = envelope.model_dump_json().encode() + b"\n"
+        elif isinstance(event, SubagentFinishedEvent):
+            self._active_subagents.pop(event.run_id, None)
 
         dead: list[asyncio.StreamWriter] = []
 

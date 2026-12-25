@@ -5,7 +5,12 @@ import json
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
-from mini_claude.core.bus.events import RunStartedEvent, StepStartedEvent
+from mini_claude.core.bus.events import (
+    RunStartedEvent,
+    StepStartedEvent,
+    SubagentFinishedEvent,
+    SubagentStartedEvent,
+)
 from mini_claude.core.transport.ipc_broadcaster import IpcEventBroadcaster
 
 
@@ -35,6 +40,26 @@ async def test_subscriber_receives_matching_event() -> None:
     data = json.loads(writer.write.call_args[0][0].rstrip(b"\n"))  # type: ignore[attr-defined]
     assert data["kind"] == "event"
     assert data["event"]["type"] == "run.started"
+
+
+# 功能：中途连接的终端先收到仍在运行的子任务状态，避免把下一条子消息当成主回复。
+# 设计：先启动两个子任务再结束一个，分别以匹配和不匹配的订阅连接，检查首条消息。
+async def test_subscribe_mid_subagent() -> None:
+    broadcaster = IpcEventBroadcaster()
+    for run_id in ("active", "done"):
+        await broadcaster.handle(SubagentStartedEvent(
+            run_id=run_id, parent_run_id="parent", description="检查", ts="t",
+        ))
+    await broadcaster.handle(SubagentFinishedEvent(
+        run_id="done", parent_run_id="parent", status="success", ts="t",
+    ))
+    writer = _make_writer()
+    broadcaster.subscribe(writer, ["subagent.*"], scope="run:done")
+    broadcaster.subscribe(writer, ["run.*"])
+    broadcaster.subscribe(writer, ["subagent.*"])
+    writer.write.assert_called_once()  # type: ignore[attr-defined]
+    event = json.loads(writer.write.call_args.args[0])["event"]  # type: ignore[attr-defined]
+    assert (event["type"], event["run_id"]) == ("subagent.started", "active")
 
 
 # 功能：验证无订阅时 handle 不向任何 writer 写入数据
