@@ -18,7 +18,7 @@ from mini_claude.core.permissions.policy import (
     assess,
     param_preview,
 )
-from mini_claude.core.permissions.review import one_shot_task, review, sensitive_scope
+from mini_claude.core.permissions.review import review, run_task, sensitive_scope
 from mini_claude.core.permissions.storage import Grant, load_permissions, save_policy_file
 
 logger = logging.getLogger(__name__)
@@ -69,7 +69,7 @@ class PermissionManager:
     def assessment(
         self, tool_name: str, params: dict[str, Any], session_id: str = "",
     ) -> Assessment:
-        parent = one_shot_task.get()
+        parent = run_task.get()
         if (
             session_id in self._closed_sessions or self._always.get(tool_name) == "deny"
             or (parent is not None and parent.cancelling())

@@ -63,7 +63,9 @@ class SpawnAgentTool(BaseTool):
         "Spawn an isolated sub-agent to handle a self-contained sub-task. "
         "The sub-agent starts with a clean context containing only the provided prompt — "
         "it does not inherit the current conversation history. "
-        "Use run_in_background=true to run in parallel; retrieve result later with agent_result."
+        "Run in the foreground if your next action depends on the result. "
+        "For independent work use run_in_background=true and continue your own work. "
+        "You will be notified when the result is ready. Do not poll."
     )
     input_schema: dict[str, Any] = {
         "type": "object",
@@ -81,7 +83,7 @@ class SpawnAgentTool(BaseTool):
             },
             "run_in_background": {
                 "type": "boolean",
-                "description": "When true, returns immediately with a run_id; use agent_result to poll.",  # noqa: E501
+                "description": "Return immediately and receive a reminder on completion.",
             },
             "subagent_type": {
                 "type": "string",
@@ -151,76 +153,50 @@ class SpawnAgentTool(BaseTool):
         child_bus.subscribe(_observe)
         child_bus.subscribe(self._parent_bus.publish)
 
-        child_registry = self._build_child_registry(child_bus, child_run_id, profile, observer)
+        child_tasks = BackgroundTaskRegistry()
+        child_registry = self._build_child_registry(
+            child_bus, child_run_id, profile, observer, child_tasks,
+        )
         child_loop = AgentLoop(
             self._provider,
             child_registry,
             child_bus,
             permission_manager=self._permission_manager,
             session_id=self._session_id,
+            background_tasks=child_tasks,
         )
 
-        await self._parent_bus.publish(
-            SubagentStartedEvent(
-                run_id=child_run_id,
-                parent_run_id=self._parent_run_id,
-                description=p.description,
-                ts=_now(),
-            )
-        )
-
-        child_run_path = self._runs_dir / child_run_id
-        child_run_path.mkdir(parents=True, exist_ok=True)
+        # 前后台在真正启动后成对发布事件，异常或取消也要结束运行状态。
+        async def _run_child() -> None:
+            async with EventWriter(self._runs_dir / child_run_id / "events.jsonl") as writer:
+                writer.subscribe(child_bus)
+                status = "failed"
+                try:
+                    await child_bus.publish(SubagentStartedEvent(
+                        run_id=child_run_id, parent_run_id=self._parent_run_id,
+                        description=p.description, ts=_now(),
+                    ))
+                    await child_loop.run(child_context)
+                    status = child_context.status
+                finally:
+                    await child_bus.publish(SubagentFinishedEvent(
+                        run_id=child_run_id, parent_run_id=self._parent_run_id,
+                        status=status, ts=_now(),
+                    ))
 
         if p.run_in_background:
-            task: asyncio.Task[None] = asyncio.create_task(
-                self._run_background(
-                    child_loop, child_context, child_bus, child_run_path, child_run_id
-                )
-            )
+            task = asyncio.create_task(_run_child())
             self._task_registry.register(child_run_id, task, child_context)
             return ToolResult(
                 content=(
                     f"Subagent started in background. run_id={child_run_id}. "
-                    f"Use agent_result(run_id='{child_run_id}') to retrieve result."
+                    "Continue independent work. Do not poll. When no other work remains, "
+                    "end your turn. The harness will resume you when a result is ready."
                 )
             )
 
-        async with EventWriter(child_run_path / "events.jsonl") as writer:
-            writer.subscribe(child_bus)
-            await child_loop.run(child_context)
-
-        await self._parent_bus.publish(
-            SubagentFinishedEvent(
-                run_id=child_run_id,
-                parent_run_id=self._parent_run_id,
-                status=child_context.status,
-                ts=_now(),
-            )
-        )
-
+        await _run_child()
         return _subagent_result(child_context)
-
-    # 后台任务协程：写事件文件，运行 loop，发布完成事件
-    async def _run_background(
-        self,
-        loop: AgentLoop,
-        context: ExecutionContext,
-        bus: EventBus,
-        run_path: Path,
-        run_id: str,
-    ) -> None:
-        async with EventWriter(run_path / "events.jsonl") as writer:
-            writer.subscribe(bus)
-            await loop.run(context)
-        await self._parent_bus.publish(
-            SubagentFinishedEvent(
-                run_id=run_id,
-                parent_run_id=self._parent_run_id,
-                status=context.status,
-                ts=_now(),
-            )
-        )
 
     # 构造子 registry；基于角色配置过滤工具，深度允许时注册嵌套 SpawnAgentTool
     def _build_child_registry(
@@ -229,6 +205,7 @@ class SpawnAgentTool(BaseTool):
         child_run_id: str,
         profile: AgentProfile | None,
         foreground_observer: EventHandler | None,
+        child_tasks: BackgroundTaskRegistry,
     ) -> ToolRegistry:
         from mini_claude.core.task.manager import TaskManager
 
@@ -268,7 +245,7 @@ class SpawnAgentTool(BaseTool):
                 parent_run_id=child_run_id,
                 permission_manager=self._permission_manager,
                 max_steps=self._max_steps,
-                task_registry=self._task_registry,
+                task_registry=child_tasks,
                 runs_dir=self._runs_dir,
                 session_id=self._session_id,
                 depth=self._depth + 1,
@@ -276,7 +253,7 @@ class SpawnAgentTool(BaseTool):
             if _allowed("spawn_agent"):
                 registry.register(nested)
             if _allowed("agent_result"):
-                registry.register(AgentResultTool(self._task_registry))
+                registry.register(AgentResultTool(child_tasks))
 
         return registry
 
@@ -289,8 +266,7 @@ class AgentResultParams(BaseModel):
 class AgentResultTool(BaseTool):
     name = "agent_result"
     description = (
-        "Retrieve the result of a background sub-agent previously started with spawn_agent. "
-        "Returns 'still running' if the sub-agent has not yet completed."
+        "Retrieve a background sub-agent's result after its completion reminder. Do not poll."
     )
     input_schema: dict[str, Any] = {
         "type": "object",
@@ -321,6 +297,7 @@ class AgentResultTool(BaseTool):
         task, context = entry
         if not task.done():
             return ToolResult(content="still running")
+        self._task_registry.acknowledge(p.run_id)
         if task.cancelled():
             return ToolResult(
                 content="Subagent was cancelled.", is_error=True, error_type="runtime_error"

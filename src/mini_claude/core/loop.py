@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -21,6 +22,7 @@ from mini_claude.core.tools.registry import ToolRegistry
 if TYPE_CHECKING:
     from mini_claude.core.compact.compactor import Compactor
     from mini_claude.core.permissions.manager import PermissionManager
+    from mini_claude.core.subagent.registry import BackgroundTaskRegistry
 
 
 log = logging.getLogger(__name__)
@@ -145,7 +147,7 @@ def _now() -> str:
 
 
 class AgentLoop:
-    # 初始化循环所需依赖：LLM provider、工具注册表、事件总线，以及可选的权限管理器、压缩器和 session ID
+    # 初始化模型、工具、事件总线和当前父任务的后台任务管理。
     def __init__(
         self,
         provider: LLMProvider,
@@ -156,6 +158,8 @@ class AgentLoop:
         compactor: Compactor | None = None,
         compact_threshold: float = 0.80,
         session_id: str = "",
+        background_tasks: BackgroundTaskRegistry | None = None,
+        pause_progress: Callable[[], None] | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -164,12 +168,23 @@ class AgentLoop:
         self._compactor = compactor
         self._compact_threshold = compact_threshold
         self._session_id = session_id
+        self._background_tasks = background_tasks
+        self._pause_progress = pause_progress
+
+    # 无论运行成功、出错或取消，都要在上报终态前等待后台任务退出。
+    async def run(self, context: ExecutionContext) -> None:
+        try:
+            await self._run_steps(context)
+        finally:
+            if self._background_tasks:
+                await self._background_tasks.close()
 
     # 驱动 plan→act→observe 循环直到上下文终止；CancelledError 向上传播
-    async def run(self, context: ExecutionContext) -> None:
+    async def _run_steps(self, context: ExecutionContext) -> None:
         recent: list[list[_Observation]] = []
         scripts_after_browser: int | None = None
         reminders: dict[int, str] = {}
+        background = self._background_tasks if self._registry.get("agent_result") else None
         system = context.system_prompt(DEFAULT_SYSTEM_PROMPT) + (
             "\n\nUse the step budget and any execution feedback in the final text block "
             "of the latest user message. Ignore earlier step reminders. "
@@ -177,6 +192,15 @@ class AgentLoop:
             f"If you give a final answer before achieving the goal, start it with {_INCOMPLETE} "
             "and explain what is done, what remains, and any blocker."
         )
+        if background and self._registry.get("spawn_agent"):
+            system += (
+                "\n\n## Subagent coordination\n"
+                "When delegating independent work, use run_in_background=true and continue. "
+                "Use the foreground for immediate dependencies. Do not poll or invent busywork. "
+                "Call agent_result only after the harness sends a completion reminder for that "
+                "run_id. If only waiting remains, end this turn without a final answer or "
+                f"{_INCOMPLETE} marker. The harness will resume you when a result is ready."
+            )
         if self._permission_manager and self._permission_manager.auto_review:
             system += (
                 "\n\nWhen tools are available, proceed directly with routine tools. "
@@ -188,6 +212,7 @@ class AgentLoop:
         while not context.is_done():
             context.step += 1
             final_step = context.step >= context.max_steps
+            can_retrieve_later = background is not None and context.step + 1 < context.max_steps
             await self._bus.publish(
                 StepStartedEvent(run_id=context.run_id, step=context.step, ts=_now())
             )
@@ -200,6 +225,15 @@ class AgentLoop:
                     "For browser research, use playwright__browser_* and reuse page snapshots. "
                     "Use read_file and write_file for local material when available."
                 )
+            if not final_step and background:
+                # 空回复不会追加历史消息，覆盖上一步提醒前先恢复未取回的结果。
+                if len(context.messages) - 1 in reminders:
+                    background.reset_reminders()
+                for rid, status in background.take_completions().items():
+                    feedback += (
+                        f"\n\nBackground subagent finished ({status}). "
+                        f"Retrieve its result with agent_result(run_id='{rid}')."
+                    )
             reminders[len(context.messages) - 1] = _step_budget(context) + feedback
             request = _with_step_reminders(
                 compact_playwright_snapshots(context.messages), reminders,
@@ -251,6 +285,7 @@ class AgentLoop:
             # [act] execute each requested tool; errors become tool results so loop continues
             received_images = False
             observations: list[_Observation] = []
+            deferred: set[str] = set()
             if final_step and response.tool_calls:
                 # 即使模型忽略限制，也不执行操作，并为会话历史补齐工具结果。
                 for tc in response.tool_calls:
@@ -259,6 +294,28 @@ class AgentLoop:
                     )
             elif response.stop_reason == "tool_use":
                 for tc in response.tool_calls:
+                    if (
+                        tc.name == "agent_result"
+                        and background
+                        and background.awaiting_reminder(str(tc.input.get("run_id")))
+                    ):
+                        deferred.add(tc.id)
+                        context.add_tool_result(
+                            tc.id, "Skipped. Wait for the completion reminder before retrieval.",
+                            is_error=True,
+                        )
+                        continue
+                    if (
+                        tc.name == "spawn_agent"
+                        and tc.input.get("run_in_background")
+                        and not can_retrieve_later
+                    ):
+                        context.add_tool_result(
+                            tc.id, "Cannot start a background task without a later tool step "
+                            "with agent_result available. Use the foreground for dependencies.",
+                            is_error=True,
+                        )
+                        continue
                     result = await invoke_tool(
                         self._registry, tc, self._bus, context.run_id,
                         permission_manager=self._permission_manager,
@@ -299,6 +356,21 @@ class AgentLoop:
                 recent = []
 
             answered = response.stop_reason == "end_turn" and not response.tool_calls
+            # 空闲时等首个结果，最后一次工具请求前等齐，给取结果和答复各留一步。
+            if background and can_retrieve_later:
+                pending = background.unannounced()
+                last_chance = context.step + 2 == context.max_steps
+                # 夹带任务状态查询仍属轮询，其他独立工具或已就绪的结果应继续交给模型。
+                polling = bool(deferred) and all(
+                    tc.id in deferred or tc.name in ("task_list", "task_get")
+                    for tc in response.tool_calls
+                )
+                if pending and (answered or polling or last_chance):
+                    if self._pause_progress:
+                        self._pause_progress()
+                    when = asyncio.ALL_COMPLETED if last_chance else asyncio.FIRST_COMPLETED
+                    await asyncio.wait(pending.values(), return_when=when)
+                    answered = False
             if answered or final_step:
                 context.result = response.text or ""
                 text = context.result.strip()
@@ -324,6 +396,8 @@ class AgentLoop:
             ):
                 if await self._compactor.compact(context, self._provider) is not None:
                     reminders.clear()
+                    if background:
+                        background.reset_reminders()
 
             await self._bus.publish(
                 StepFinishedEvent(run_id=context.run_id, step=context.step, ts=_now())

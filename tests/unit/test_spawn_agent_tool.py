@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -89,6 +90,27 @@ async def test_unsuccessful_subagent_result(tmp_path: Path, background: bool, bl
         result = await AgentResultTool(registry).invoke({"run_id": run_id})
     assert result.is_error and result.error_type == "tool_error"
     assert (partial if blocked else "llm_error") in result.content
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+# 功能：前后台子任务取消或异常时仍发出一次失败终态，并继续抛出原异常。
+# 设计：在子循环中模拟中断，分别等待前台调用和注册的后台任务，核对父总线的起止事件。
+async def test_subagent_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, background: bool, error: type[BaseException],
+) -> None:
+    monkeypatch.setattr("mini_claude.core.loop.AgentLoop.run", AsyncMock(side_effect=error("stop")))
+    tool, registry, bus = _make_tool(tmp_path)
+    collect = AsyncMock()
+    bus.subscribe(collect)
+    with pytest.raises(error, match="stop"):
+        await tool.invoke({"description": "检查", "prompt": "检查", "run_in_background": background})
+        if background:
+            (task, _), = registry.all()
+            await task
+    started, finished = [call.args[0] for call in collect.await_args_list]
+    assert (started.type, finished.type) == ("subagent.started", "subagent.finished")
+    assert finished.run_id == started.run_id and finished.status == "failed"
 
 
 # 功能：后台模式应立即返回含 run_id 的消息，不阻塞等待子 agent
@@ -214,3 +236,7 @@ async def test_foreground_publishes_started_event(tmp_path: Path) -> None:
     assert len(started) == 1
     assert started[0].parent_run_id == "parent-run-01"
     assert started[0].description == "test task"
+    # 单独回放子任务的事件文件时，终端也要能识别子任务边界。
+    path = tmp_path / started[0].run_id / "events.jsonl"
+    kinds = [json.loads(line)["type"] for line in path.read_text().splitlines()]
+    assert (kinds[0], kinds[-1]) == ("subagent.started", "subagent.finished")

@@ -15,6 +15,8 @@ from mini_claude.core.bus.events import (
     PermissionGrantedEvent,
     PermissionRequestedEvent,
     RunProgressEvent,
+    SubagentFinishedEvent,
+    ToolCallStartedEvent,
 )
 from mini_claude.core.config import MiniConfig
 from mini_claude.core.events.bus import EventBus
@@ -288,6 +290,241 @@ async def test_session_history_and_notes_injected(tmp_path: Path) -> None:
     assert "Python 3.12" in provider.system
     assert (store.runs_dir("sess-1") / "run-new" / "events.jsonl").exists()
     assert not (tmp_path / "runs" / "run-new").exists()
+
+
+# 功能：后台执行期间主任务继续工作，完成后只提醒一次，正文由主模型主动取回。
+# 设计：让两个子任务等主模型执行独立步骤后再一起结束，核对成功和受阻状态、请求副本及落盘历史。
+async def test_background_result_reminders(tmp_path: Path) -> None:
+    release, finished = asyncio.Event(), asyncio.Event()
+    statuses: dict[str, str] = {}
+    requests: list[list[dict[str, Any]]] = []
+
+    # 在两个子任务都发出完成事件后再结束主模型的独立步骤。
+    async def receive(event: BaseModel) -> None:
+        if isinstance(event, SubagentFinishedEvent):
+            statuses[event.run_id] = event.status
+            if len(statuses) == 2:
+                finished.set()
+
+    # 子任务只在主模型发起第二次请求后才能完成。
+    async def reply(*, messages: list[dict[str, Any]], run_id: str, step: int, **_: Any) -> LlmResponse:
+        if run_id != "main":
+            await release.wait()
+            return LlmResponse("end_turn", text=messages[0]["content"][0]["text"])
+        requests.append(messages)
+        if step == 1:
+            return LlmResponse("tool_use", tool_calls=[
+                ToolCallBlock(str(i), "spawn_agent", {
+                    "description": "核对", "prompt": text, "run_in_background": True,
+                }) for i, text in enumerate(("result A", "[未完成] result B"))
+            ])
+        if step == 2:
+            release.set()
+            await finished.wait()
+            return LlmResponse("tool_use", tool_calls=[ToolCallBlock("list", "task_list", {})])
+        if step == 3:
+            return LlmResponse("tool_use", tool_calls=[
+                ToolCallBlock(rid, "agent_result", {"run_id": rid}) for rid in statuses
+            ])
+        return LlmResponse("end_turn", text="已核对")
+
+    provider = AsyncMock()
+    provider.chat.side_effect = reply
+    runner = AgentRunner(_config(6), provider=provider, extra_handlers=[receive])
+    store = SessionStore(tmp_path)
+    session = Session(id="chat", mode="chat", status="active", title="", created_at="t", updated_at="t")
+    store.append_message(session.id, "user", "核对")
+    async with asyncio.timeout(2):
+        result = await runner.run_and_capture("核对", run_id="main", session=session, store=store)
+    assert result.status == "success" and len(requests) == 4
+    assert set(statuses.values()) == {"success", "blocked"}
+    notes = [request[-1]["content"][-1]["text"] for request in requests]
+    for rid, status in statuses.items():
+        call = f"agent_result(run_id='{rid}')"
+        assert call in notes[2] and status in notes[2]
+        assert sum(note.count(call) for note in notes) == 1
+        assert call not in str(store.read_messages(session.id))
+    assert "result A" not in notes[2] and "result B" not in notes[2]
+    assert requests[3][:-2] == requests[2]
+    assert {b["content"] for b in requests[3][-1]["content"][:-1]} == {"result A", "[未完成] result B"}
+
+
+@pytest.mark.parametrize("empty_turn", [False, True])
+# 功能：等待中的空回复不丢失已完成的提醒，压缩后只重发尚未取回的结果。
+# 设计：分别让两个子任务同时或先后结束，取回第一个时触发真实压缩，检查第二个仍可领取。
+async def test_background_reminders_after_compaction(tmp_path: Path, empty_turn: bool) -> None:
+    children: list[str] = []
+    notes: list[str] = []
+    release = asyncio.Event()
+    retrieve = 4 if empty_turn else 3
+
+    # 用不含编号的摘要模拟压缩器，避免模型从摘要中猜到任务编号。
+    async def reply(*, run_id: str, step: int, messages: list[dict[str, Any]], **_: Any) -> LlmResponse:
+        if run_id == "compact":
+            return LlmResponse("end_turn", text="已取回第一份结果")
+        if run_id == "main:progress":
+            return LlmResponse("end_turn", text="核对中")
+        if run_id != "main":
+            children.append(run_id)
+            if empty_turn and len(children) == 2:
+                await release.wait()
+            return LlmResponse("end_turn", text=run_id)
+        notes.append(messages[-1]["content"][-1]["text"])
+        if step == 1:
+            return LlmResponse("tool_use", [
+                ToolCallBlock(uid, "spawn_agent", {
+                    "description": uid, "prompt": uid, "run_in_background": True,
+                }) for uid in ("a", "b")
+            ])
+        if step == 2:
+            return LlmResponse("end_turn", text="等待任务")
+        if empty_turn and step == 3:
+            release.set()
+            return LlmResponse("end_turn")
+        if step in (retrieve, retrieve + 1):
+            return LlmResponse("tool_use", [
+                ToolCallBlock(f"get-{step}", "agent_result", {"run_id": children[step - retrieve]}),
+            ], usage=UsageStats(100, 10, context_pct=0.9) if step == retrieve else None)
+        return LlmResponse("end_turn", text=messages[-1]["content"][0]["content"])
+
+    provider = AsyncMock()
+    provider.chat.side_effect = reply
+    config = _config(6)
+    config.compaction.auto_threshold = 0.8
+    runner = AgentRunner(config, provider=provider, runs_dir=tmp_path)
+    async with asyncio.timeout(2):
+        result = await runner.run_and_capture("核对", run_id="main")
+    first, second = children
+    assert first in notes[retrieve - 1] and second in notes[retrieve - 1]
+    assert first not in notes[retrieve] and second in notes[retrieve]
+    assert result.result == second
+
+
+@pytest.mark.parametrize("mode", ["idle", "early_query", "mixed_query", "last_tool_step"])
+# 功能：空闲、过早查结果或即将用完工具预算时，挂起主循环和进度汇报，完成后才恢复。
+# 设计：子任务等待多个汇报周期，核对唤醒请求的提示内容和取回结果，排除多余推理和提前结束。
+async def test_resume_on_background_completion(
+    tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("mini_claude.core.progress._REPORT_SECONDS", 0.01)
+    idle = asyncio.Event()
+    get_step = 2 if mode == "last_tool_step" else 3
+    child_id = ""
+    notes = []
+    reports = []
+    started = []
+
+    # 记录真实执行的工具，提前查结果的请求不应进入总线或进度汇报。
+    async def receive(event: BaseModel) -> None:
+        if isinstance(event, ToolCallStartedEvent):
+            started.append(event.tool_use_id)
+
+    # 模拟模型暂停或试图轮询，收到完成提示后才取回结果。
+    async def reply(*, run_id: str, messages: list[dict[str, Any]], step: int, **_: Any) -> LlmResponse:
+        nonlocal child_id
+        if run_id == "main:progress":
+            reports.append(step)
+            return LlmResponse("end_turn", text="正在检查")
+        if run_id != "main":
+            child_id = run_id
+            if mode != "last_tool_step":
+                await idle.wait()
+            await asyncio.sleep(0.04)
+            return LlmResponse("end_turn", text="子任务结果")
+        notes.append(messages[-1]["content"][-1]["text"])
+        if step == 1:
+            return LlmResponse("tool_use", tool_calls=[ToolCallBlock("spawn", "spawn_agent", {
+                "description": "检查", "prompt": "检查", "run_in_background": True,
+            })])
+        if step == get_step:
+            return LlmResponse("tool_use", tool_calls=[ToolCallBlock("get", "agent_result", {"run_id": child_id})])
+        if step == 2:
+            idle.set()
+            if mode == "idle":
+                return LlmResponse("end_turn", text="等待检查结果")
+            rid = messages[-1]["content"][0]["content"].split("run_id=")[1].split(".")[0]
+            calls = [ToolCallBlock("early", "agent_result", {"run_id": rid})]
+            if mode == "mixed_query":
+                calls.append(ToolCallBlock("list", "task_list", {}))
+            return LlmResponse("tool_use", tool_calls=calls)
+        return LlmResponse("end_turn", text=messages[-1]["content"][0]["content"])
+
+    provider = AsyncMock()
+    provider.chat.side_effect = reply
+    runner = AgentRunner(
+        _config(3 if mode == "last_tool_step" else 6), provider=provider,
+        runs_dir=tmp_path, extra_handlers=[receive],
+    )
+    async with asyncio.timeout(2):
+        result = await runner.run_and_capture("检查", run_id="main")
+    assert len(notes) == get_step + 1 and f"agent_result(run_id='{child_id}')" in notes[get_step - 1]
+    assert result.result == "子任务结果" and not reports
+    assert started == (["spawn", "list", "get"] if mode == "mixed_query" else ["spawn", "get"])
+
+
+@pytest.mark.parametrize("override", [None, "按三阶段工作流协调任务"])
+# 功能：普通会话和技能都有调度规则，提前取结果不影响同批工具或主模型的下一步。
+# 设计：子任务必须等父模型做完独立工作才可结束，核对每个调用的回执、通知时机与系统前缀。
+async def test_early_result_does_not_block_independent_work(tmp_path: Path, override: str | None) -> None:
+    release = asyncio.Event()
+    requests = []
+
+    # 第二步夹带提前查询，第三步仍能做独立工作并释放子任务。
+    async def reply(*, run_id: str, step: int, messages: list[dict[str, Any]], system: str, **_: Any) -> LlmResponse:
+        if run_id == "main:progress":
+            return LlmResponse("end_turn", text="核对中")
+        if run_id != "main":
+            await release.wait()
+            return LlmResponse("end_turn", text="核对完毕")
+        requests.append((system, messages[-1]["content"]))
+        if step == 1:
+            return LlmResponse("tool_use", [ToolCallBlock("spawn", "spawn_agent", {
+                "description": "核对", "prompt": "核对", "run_in_background": True,
+            })])
+        rid = requests[1][1][0]["content"].split("run_id=")[1].split(".")[0]
+        if step == 2:
+            return LlmResponse("tool_use", [
+                ToolCallBlock("early", "agent_result", {"run_id": rid}),
+                ToolCallBlock("create", "task_create", {"subject": "整理数据"}),
+            ])
+        if step == 3:
+            release.set()
+            return LlmResponse("end_turn", text="等待核对")
+        if step == 4:
+            return LlmResponse("tool_use", [ToolCallBlock("get", "agent_result", {"run_id": rid})])
+        return LlmResponse("end_turn", text=messages[-1]["content"][0]["content"])
+
+    provider = AsyncMock()
+    provider.chat.side_effect = reply
+    runner = AgentRunner(_config(6), provider=provider, runs_dir=tmp_path)
+    async with asyncio.timeout(2):
+        outcome = await runner.run_and_capture("整理数据", run_id="main", system_prompt_override=override)
+    assert outcome.result == "核对完毕"
+    early, create, note = requests[2][1]
+    assert early["tool_use_id"] == "early" and early.get("is_error") and "reminder" in early["content"]
+    assert create["tool_use_id"] == "create" and "整理数据" in create["content"]
+    assert "agent_result(" not in note["text"] and "agent_result(" in requests[3][1][-1]["text"]
+    system, = {s for s, _ in requests}
+    assert "Do not poll" in system and "agent_result" in system and "waiting" in system
+    assert override is None or override in system
+
+
+@pytest.mark.parametrize(("steps", "allowed"), [(2, None), (5, ["spawn_agent"])])
+# 功能：工具白名单或剩余步数不允许取回结果时，不启动无人接收的后台任务。
+# 设计：模拟最后一个工具步骤和仅开放派生的技能，核对错误回执和模型调用次数。
+async def test_background_spawn_requires_retrieval(tmp_path: Path, steps: int, allowed: list[str] | None) -> None:
+    provider = AsyncMock()
+    provider.chat.side_effect = [
+        LlmResponse("tool_use", tool_calls=[ToolCallBlock("spawn", "spawn_agent", {
+            "description": "检查", "prompt": "检查", "run_in_background": True,
+        })]),
+        LlmResponse("end_turn", text="[未完成] 无法取回结果"),
+    ]
+    runner = AgentRunner(_config(steps), provider=provider, runs_dir=tmp_path)
+    await runner.run_and_capture("检查", run_id="main", tool_whitelist=allowed)
+    block = provider.chat.await_args_list[1].kwargs["messages"][-1]["content"][0]
+    assert block.get("is_error") and "agent_result" in block["content"]
+    assert provider.chat.await_count == 2 and [path.name for path in tmp_path.iterdir()] == ["main"]
 
 
 # 功能：连续三轮沉默后，后台汇报与第四次主请求并行，只有主模型的自发文字进入历史。

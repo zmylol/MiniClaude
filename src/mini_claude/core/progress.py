@@ -53,6 +53,12 @@ class ProgressReporter:
             if self._timer is None:
                 self._schedule()
 
+    # 主模型输出正文或进入后台等待时暂停汇报，下一步重新计时。
+    def pause(self) -> None:
+        self._silent_steps = 0
+        self._tools.clear()
+        self._cancel()
+
     # 只根据主任务的步骤、正文和工具状态生成汇报。
     async def observe(self, event: BaseModel) -> None:
         if getattr(event, "run_id", None) != self._run_id:
@@ -65,9 +71,7 @@ class ProgressReporter:
                 self._launch()
             self._silent_steps += 1
         elif isinstance(event, LlmTokenEvent) and event.token.strip():
-            self._silent_steps = 0
-            self._tools.clear()
-            self._cancel()
+            self.pause()
             return
         elif isinstance(event, (ToolCallStartedEvent, ToolCallFinishedEvent, ToolCallFailedEvent)):
             status = event.type.removeprefix("tool.call_")

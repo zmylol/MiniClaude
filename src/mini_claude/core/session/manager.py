@@ -16,7 +16,7 @@ from mini_claude.core.bus.events import (
     SkillInvokedEvent,
 )
 from mini_claude.core.events.bus import EventBus
-from mini_claude.core.permissions.review import one_shot_task, user_request
+from mini_claude.core.permissions.review import run_task, user_request
 from mini_claude.core.runs import new_run_id
 from mini_claude.core.session.model import Session, SessionMode
 from mini_claude.core.session.store import SessionStore
@@ -126,9 +126,7 @@ class SessionManager:
 
             runner = self._runner_factory()
             token = user_request.set(content)
-            owner = one_shot_task.set(
-                asyncio.current_task() if session.mode == "one_shot" else None
-            )
+            owner = run_task.set(asyncio.current_task())
             try:
                 await runner.run_and_capture(
                     goal,
@@ -139,7 +137,7 @@ class SessionManager:
                     tool_whitelist=tool_whitelist,
                 )
             finally:
-                one_shot_task.reset(owner)
+                run_task.reset(owner)
                 user_request.reset(token)
                 # 后台子任务已继承本轮请求，父任务取消时也要撤销权限。
                 if session.mode == "one_shot":

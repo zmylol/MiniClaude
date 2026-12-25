@@ -78,8 +78,6 @@ class AgentRunner:
         self._trace = trace
         self._permission_manager = permission_manager
         self._mcp_manager = mcp_manager
-        # 跨 run 共享的后台 subagent 任务注册表
-        self._task_registry = BackgroundTaskRegistry()
 
     # 构建工具注册表，注入 TaskManager（任务工具共享同一实例）；可选注入 SpawnAgentTool
     def _build_registry(
@@ -91,6 +89,7 @@ class AgentRunner:
         run_id: str | None = None,
         provider: LLMProvider | None = None,
         bus: EventBus | None = None,
+        background_tasks: BackgroundTaskRegistry | None = None,
         foreground_observer: EventHandler | None = None,
         child_runs_dir: Path | None = None,
         session_id: str = "",
@@ -121,6 +120,8 @@ class AgentRunner:
             if _ok(note_tool.name):
                 registry.register(note_tool)
         if provider is not None and bus is not None and run_id is not None:
+            if background_tasks is None:
+                background_tasks = BackgroundTaskRegistry()
             runs_dir = child_runs_dir or self._runs_dir
             if _ok("spawn_agent"):
                 registry.register(
@@ -131,14 +132,14 @@ class AgentRunner:
                         parent_run_id=run_id,
                         permission_manager=self._permission_manager,
                         max_steps=self._config.agent.max_steps,
-                        task_registry=self._task_registry,
+                        task_registry=background_tasks,
                         runs_dir=runs_dir,
                         session_id=session_id,
                         depth=0,
                     )
                 )
             if _ok("agent_result"):
-                registry.register(AgentResultTool(self._task_registry))
+                registry.register(AgentResultTool(background_tasks))
         if self._mcp_manager is not None:
             for mcp_tool in self._mcp_manager.get_tools(resources):
                 if _ok(mcp_tool.name):
@@ -212,6 +213,7 @@ class AgentRunner:
                     else self._runs_dir
                 )
                 progress = ProgressReporter(context, provider, bus)
+                background_tasks = BackgroundTaskRegistry()
                 resources = AsyncExitStack()
                 registry = self._build_registry(
                     task_manager,
@@ -220,6 +222,7 @@ class AgentRunner:
                     run_id=run_id,
                     provider=provider,
                     bus=bus,
+                    background_tasks=background_tasks,
                     foreground_observer=progress.observe_permission,
                     child_runs_dir=child_runs_dir,
                     session_id=session_id_str,
@@ -238,6 +241,8 @@ class AgentRunner:
                 loop_bus.subscribe(bus.publish)
                 loop = AgentLoop(
                     provider, registry, loop_bus,
+                    background_tasks=background_tasks,
+                    pause_progress=progress.pause,
                     permission_manager=self._permission_manager,
                     compactor=compactor,
                     compact_threshold=self._config.compaction.auto_threshold,

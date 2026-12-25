@@ -285,11 +285,12 @@ async def test_subagent_reviews_each_action(tmp_path: Path, monkeypatch: pytest.
     assert all(a["user_request"] == "帮我整理 ../notes.txt" for a in audits)
 
 
-@pytest.mark.parametrize("when", ["cancelling", "finishing", "closed"])
-# 功能：取消单次运行也会关闭会话，禁止后台子任务沿用原请求获得模型批准。
-# 设计：分别在取消处理、运行结束回调和会话关闭后放行后台写入，核对取消传播、落盘和拒绝结果。
-async def test_cancelled_one_shot_blocks_background_write(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str,
+@pytest.mark.parametrize("mode", ["one_shot", "chat"])
+@pytest.mark.parametrize("when", ["cancelling", "finishing", "closed", "llm_error"])
+# 功能：父任务取消或推理失败时撤销后台写入，子任务必须在父任务结束前退出。
+# 设计：分别在取消处理、结束回调和运行退出后放行写入，区分权限拒绝与子任务提前终止。
+async def test_parent_exit_blocks_background_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, when: str,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -299,20 +300,24 @@ async def test_cancelled_one_shot_blocks_background_write(
     started, release, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
     closed: list[str] = []
     failures: list[str] = []
+    finished: list[str] = []
 
     # 批准派生请求，和守护进程一样在收到关闭事件时撤销权限。
     async def collect(event: BaseModel) -> None:
         if isinstance(event, PermissionRequestedEvent):
             permissions.respond(event.tool_use_id, "allow_once")
-        elif isinstance(event, RunFinishedEvent) and event.run_id == "parent" and when == "finishing":
-            release.set()
-            await done.wait()
+        elif isinstance(event, RunFinishedEvent) and event.run_id == "parent":
+            finished.append(event.run_id)
+            if when == "finishing":
+                release.set()
+                await done.wait()
         elif isinstance(event, SessionClosedEvent):
             closed.append(event.session_id)
             permissions.cancel_session(event.session_id, reason="session_closed")
         elif isinstance(event, ToolCallFailedEvent) and event.tool_use_id == "write":
             failures.append(event.error_class)
         elif isinstance(event, SubagentFinishedEvent):
+            finished.append(event.status)
             done.set()
 
     # 父任务挂起等待取消，子任务保留实际继承的用户请求。
@@ -322,6 +327,11 @@ async def test_cancelled_one_shot_blocks_background_write(
                 return LlmResponse("tool_use", tool_calls=[ToolCallBlock("spawn", "spawn_agent", {
                     "description": "写入报告", "prompt": "写入报告", "run_in_background": True,
                 })])
+            if when == "llm_error":
+                await started.wait()
+                raise RuntimeError("model unavailable")
+            if when == "finishing":
+                return LlmResponse("end_turn", text="等待报告")
             try:
                 await asyncio.Event().wait()
             finally:
@@ -342,19 +352,30 @@ async def test_cancelled_one_shot_blocks_background_write(
     provider.chat.side_effect = plan
     store = SessionStore(tmp_path / "sessions")
     sessions = SessionManager(store, lambda: _runner(provider, bus, permissions, tmp_path), bus)
-    session = await sessions.create("one_shot")
+    session = await sessions.create(mode)
     async with asyncio.timeout(4):
         parent = asyncio.create_task(sessions.send_message(session.id, "写入报告", run_id="parent"))
         await started.wait()
-        parent.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        if when == "llm_error":
             await parent
+        else:
+            parent.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await parent
         release.set()
         await done.wait()
 
     assert not Path("report.md").exists()
-    assert failures == ["permission_denied"]
+    if when == "cancelling":
+        assert failures == ["permission_denied"]
+        assert finished == ["success", "parent"]
+    else:
+        assert failures == []
+        assert finished == ["failed", "parent"]
     reviewer.chat.assert_awaited_once()
     assert json.loads(reviewer.chat.await_args.kwargs["messages"][0]["content"])["tool"] == "spawn_agent"
-    assert closed == [session.id]
-    assert session.status == store.read_meta(session.id).status == "closed"
+    if mode == "one_shot":
+        assert closed == [session.id]
+        assert session.status == store.read_meta(session.id).status == "closed"
+    else:
+        assert not closed and session.status != "closed"
