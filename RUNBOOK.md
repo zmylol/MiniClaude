@@ -82,6 +82,17 @@ Bash 退出码非零时，工具返回 `command_failed` 和退出码。超时、
 `ctx` 显示最近一次请求占用的上下文比例，计入普通输入、缓存读取、缓存写入和输出。
 自动压缩只依据含缓存的输入占比触发，所以 `ctx` 达到阈值时可能还不会压缩。
 
+### DeepSeek Flash 按需加载 MCP 工具
+
+使用 `ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic` 和
+`MINI_LLM_DEFAULT_MODEL=deepseek-flash` 时，MiniClaude 自动为 MCP 工具启用
+[`defer_loading`](https://api-docs.deepseek.com/zh-cn/guides/tool_calls/)。每次请求仍发送完整工具定义，
+模型起初只看到内置工具和可搜索的 MCP 工具名。首次使用时，模型调用 `search_tools` 按名称或关键词
+加载最多 5 个匹配项。搜索只读本轮目录，实际执行仍需通过原有审批。会话压缩后可能需要重新搜索。
+
+当 `MINI_MAX_STEPS` 小于 3 或技能白名单未包含 `search_tools` 时，MiniClaude 直接提供允许的 MCP 工具。
+其他模型的加载方式保持不变。
+
 ### 使用 Playwright 操作网页
 
 项目通过 `npx` 启动固定版本的 [Playwright MCP](https://github.com/microsoft/playwright-mcp)。

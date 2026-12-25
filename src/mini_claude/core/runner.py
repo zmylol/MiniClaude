@@ -142,7 +142,12 @@ class AgentRunner:
             if _ok("agent_result"):
                 registry.register(AgentResultTool(background_tasks))
         if self._mcp_manager is not None:
-            defer_mcp = self._config.llm.default_model == "deepseek-flash" and _ok("search_tools")
+            # 首次使用需要依次搜索、调用和回答，短预算下直接提供工具。
+            defer_mcp = (
+                self._config.llm.default_model == "deepseek-flash"
+                and self._config.agent.max_steps >= 3
+                and _ok(SearchToolsTool.name)
+            )
             for mcp_tool in self._mcp_manager.get_tools(resources):
                 if _ok(mcp_tool.name):
                     registry.register(mcp_tool, defer_loading=defer_mcp)
