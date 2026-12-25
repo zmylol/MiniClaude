@@ -56,10 +56,24 @@ def resolve_bash_cwd(cwd: str) -> Path:
     raise ValueError("cwd must be an existing directory in the workspace")
 
 
-# 只识别无需 Shell 展开、参数局限在指定目录内的读取；审批和执行使用同一解析器。
-def simple_read(command: str, cwd: str = ".") -> tuple[Path, list[str]] | None:
-    match = re.fullmatch(r" *(?:cd +([\w./][\w./-]*) *&& *)?([\w. /-]+)", command)
+# 单次读取只展开明确的用户主目录前缀，不执行任意 Shell 表达式。
+def _read_path(base: Path, value: str) -> Path:
+    prefix, _, rest = value.partition("/")
+    if prefix in ("~", "$HOME", "${HOME}"):
+        return Path.home() / rest.lstrip("/")
+    if "$" in value or "~" in value:
+        raise ValueError("unsupported shell expansion")
+    return base / value
+
+
+# 可复用授权限于指定目录；单次审核可以指定其他目录，执行时固定为真实路径。
+def simple_read(
+    command: str, cwd: str = ".", *, once: bool = False,
+) -> tuple[Path, list[str]] | None:
+    match = re.fullmatch(r" *(?:cd +([\w./~${}][\w./~${}-]*) *&& *)?([\w. /~${}-]+)", command)
     if not match:
+        return None
+    if not once and ("~" in command or "$" in command):
         return None
     args = match[2].split()
     if not args or args[0] not in _READ_PROGRAMS:
@@ -67,26 +81,55 @@ def simple_read(command: str, cwd: str = ".") -> tuple[Path, list[str]] | None:
     try:
         base = resolve_bash_cwd(cwd)
         if match[1]:
-            prefix = Path(match[1])
-            if prefix.is_absolute() or ".." in prefix.parts:
-                return None
-            base = resolve_bash_cwd(str(base / prefix))
-        for arg in args[1:]:
+            if once:
+                base = _read_path(base, match[1]).resolve(strict=True)
+                if not base.is_dir():
+                    return None
+            else:
+                prefix = Path(match[1])
+                if prefix.is_absolute() or ".." in prefix.parts:
+                    return None
+                base = resolve_bash_cwd(str(base / prefix))
+        # macOS 可能把首个文件名之后的选项当作文件，限定读取只接受前置选项。
+        first_path = 1
+        if args[0] in ("head", "tail") and len(args) > 1:
+            if args[1] == "-n":
+                if len(args) < 3 or not re.fullmatch(r"[0-9]+", args[2]):
+                    return None
+                first_path = 3
+            elif re.fullmatch(r"-[0-9]+", args[1]):
+                first_path = 2
+        elif args[0] in ("ls", "wc"):
+            option = r"-[alhtrS]+" if args[0] == "ls" else r"-[clmw]+"
+            while first_path < len(args) and re.fullmatch(option, args[first_path]):
+                first_path += 1
+        for i, arg in enumerate(args[first_path:], first_path):
             if arg.startswith("-"):
-                if args[0] == "ls" and re.fullmatch(r"-[alhtrS]+", arg):
-                    continue
-                if args[0] in ("head", "tail") and re.fullmatch(r"-(n|\d+)", arg):
-                    continue
-                if args[0] == "wc" and re.fullmatch(r"-[clmw]+", arg):
-                    continue
                 return None
-            if Path(arg).is_absolute() or ".." in Path(arg).parts:
-                return None
-            if not (base / arg).resolve().is_relative_to(base):
+            if once:
+                if args[0] == "echo":
+                    return None
+                path = _read_path(base, arg)
+                if args[0] == "ls" and path.is_symlink():
+                    return None
+                target = path.resolve(strict=True)
+                if not (target.is_file() or target.is_dir()):
+                    return None
+                args[i] = str(target)
+            elif (
+                Path(arg).is_absolute() or ".." in Path(arg).parts
+                or not (base / arg).resolve().is_relative_to(base)
+            ):
                 return None
     except (ValueError, OSError, RuntimeError):
         return None
     return base, [_READ_PROGRAMS[args[0]], *args[1:]]
+
+
+# 单次授权包含工作目录和每个读取目标，不包含系统程序、选项或行数。
+def read_scope(read: tuple[Path, list[str]]) -> str:
+    base, argv = read
+    return "\n".join([str(base), *(arg for arg in argv[1:] if arg.startswith("/"))])
 
 
 class BashParams(BaseModel):
@@ -137,7 +180,10 @@ class BashTool(BaseTool):
 
         try:
             # 限定读取直接启动系统程序，不让 PATH、CDPATH 或 Shell 改变审批目标。
-            read = simple_read(command, p.cwd)
+            scope = params.get("_read_once")
+            read = simple_read(command, p.cwd, once=scope is not None)
+            if scope is not None and (not read or read_scope(read) != scope):
+                raise PermissionError("Read target changed after approval")
             sandboxed = read is None and bool(params.get("_reviewed"))
             if read:
                 directory, argv = read

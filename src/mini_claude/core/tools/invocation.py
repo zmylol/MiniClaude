@@ -191,6 +191,8 @@ async def invoke_tool(
                     )
                 if approved.operation == "create":
                     invocation["_create_only"] = True
+                if approved.operation == "read_once":
+                    invocation["_read_once"] = approved.scope
                 if tool_call.name == "bash" and decision == "model_allow":
                     invocation["_reviewed"] = True
             async with asyncio.timeout(timeout):

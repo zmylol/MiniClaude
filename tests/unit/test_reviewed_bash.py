@@ -27,7 +27,7 @@ async def test_reviewed_shell_is_confined(tmp_path: Path, monkeypatch: pytest.Mo
     (root / "link").symlink_to(outside)
     monkeypatch.chdir(root)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fake")
-    command = """cd workspace && python3 - <<'EOF'
+    command = f'cd "{root}" && ' + """cd workspace && python3 - <<'EOF'
 import os, socket
 from pathlib import Path
 assert 'ANTHROPIC_API_KEY' not in os.environ
@@ -54,7 +54,7 @@ except PermissionError:
 else:
     raise AssertionError('network')
 EOF
-test $? -eq 0 && grep 测试 input.txt | sed 's/测试/ok/'
+test $? -eq 0 && grep 测试 input.txt 2>/dev/null | sed 's/测试/ok/'
 """
     # 大于常见管道缓冲区的脚本也不能回退到工作区临时文件。
     command = command.replace("import os", "#" + "x" * 16_384 + "\nimport os")

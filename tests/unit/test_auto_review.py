@@ -13,7 +13,8 @@ from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.types import LlmResponse, ToolCallBlock
 from mini_claude.core.permissions.manager import PermissionManager
 from mini_claude.core.permissions.review import user_request
-from mini_claude.core.tools.builtin import WriteFileTool
+from mini_claude.core.tools.builtin import BashTool, WriteFileTool
+from mini_claude.core.tools.builtin.bash import simple_read
 from mini_claude.core.tools.invocation import invoke_tool
 from mini_claude.core.tools.registry import ToolRegistry
 
@@ -66,9 +67,157 @@ async def test_review_each_action(monkeypatch: pytest.MonkeyPatch) -> None:
         assert reviewer.chat.await_count == i
         call = reviewer.chat.await_args.kwargs
         assert call["tool_schemas"] == [] and call["system"]
-        data = json.loads(call["messages"][0]["content"])
+        assert len(call["messages"]) == 1
+        content = call["messages"][0]["content"]
+        data = json.loads(content)
         assert data["user_request"] == "整理项目资料" and data["params"] == params
+        assert data["tool"] == tool and data["workspace"] == str(Path.cwd())
+        assert content == json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        assert ("read-only offline" in call["system"]) == (tool == "bash")
+        assert ("requested new file" in call["system"]) == (tool == "write_file")
+        assert ("signed in" in call["system"]) == tool.startswith("playwright__")
+        if tool == "bash":
+            assert "operation" not in data and "scope" not in data
+        if tool == "write_file":
+            assert data["operation"] == "create" and data["scope"] == str(Path.cwd() / "workspace")
     assert not Path("policy.toml").exists()
+
+
+@pytest.mark.parametrize("command", [
+    'cd "{root}" && find . -name README.md | sort',
+    "grep 标题 {root}/README.md 2>/dev/null | head",
+    "ls -la workspace/ 2>/dev/null | wc -l",
+    "cd src && ls ../tests | head",
+    "cd src && ls .. | head",
+    'cd "src" && ls .. | head',
+    "awk '{print $1 / $2}' data.txt",
+    "cd ../ && grep 标题 README.md | head",
+])
+# 功能：项目绝对路径和丢弃标准错误不应跳过模型审批。
+# 设计：复现子智能体常用的复合命令，确认模型收到原命令，用户不会收到审批卡。
+async def test_workspace_shell_review(command: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mini_claude.core.permissions.review.reviewed_shell_available", lambda: True)
+    Path("src").mkdir()
+    reviewer = AsyncMock()
+    reviewer.chat.return_value = LlmResponse("end_turn", text="ALLOW")
+    params = {"command": command.replace("{root}", str(Path.cwd()))}
+    if command.startswith("cd ../"):
+        params["cwd"] = "src"
+    assert await _check(PermissionManager(reviewer=reviewer), "bash", params) == ("model_allow", {})
+    assert json.loads(reviewer.chat.await_args.kwargs["messages"][0]["content"])["params"] == params
+
+
+@pytest.mark.parametrize("command", [
+    "cat {root}/notes.txt", "cat ../notes.txt", "cd {root} && cat notes.txt",
+    "cat ~/notes.txt", "head -n 1 $HOME/notes.txt", "tail -n 1 ../notes.txt",
+])
+# 功能：明确的外部只读命令可以由模型逐次批准，不能复用旧授权或依赖命令沙箱。
+# 设计：在父目录放置测试文件，实际执行读取后要求模型转人工，核对范围和单次选项。
+async def test_external_read_once(
+    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("mini_claude.core.permissions.review.reviewed_shell_available", lambda: False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    target = tmp_path / "notes.txt"
+    target.write_text("outside data")
+    Path("policy.toml").write_text('[always]\nbash = "allow"\n')
+    reviewer = AsyncMock()
+    reviewer.chat.side_effect = [
+        LlmResponse("end_turn", text="ALLOW"), LlmResponse("end_turn", text="ASK 需要确认"),
+    ]
+    manager = PermissionManager(reviewer=reviewer, policy_file=Path("policy.toml"), timeout_s=0.1)
+    registry = ToolRegistry()
+    registry.register(BashTool())
+    params = {"command": command.format(root=tmp_path)}
+    result = await invoke_tool(
+        registry, ToolCallBlock("id", "bash", params), EventBus(), "child", permission_manager=manager,
+    )
+    assert not result.is_error and result.content == "outside data"
+    decision, event = await _check(manager, "bash", params)
+    assert decision == "deny_once" and event["choices"] == ["allow_once", "deny_once"]
+    assert reviewer.chat.await_count == 2 and str(target) in event["scope"]
+    assert "需要确认" in event["reason"]
+
+
+@pytest.mark.parametrize("command", [
+    "head notes -n 1", "tail notes -n 1", "ls notes -l", "wc notes -c",
+    "head -n", "tail -n notes",
+])
+# 功能：限定读取的选项必须在文件名前，-n 后必须有行数。
+# 设计：macOS 会把文件名之后的选项当文件读取，检查两种授权均不跳过这些路径。
+def test_simple_read_rejects_ambiguous_options(command: str) -> None:
+    Path("notes").touch()
+    assert simple_read(command) is None
+    assert simple_read(command, once=True) is None
+
+
+# 功能：沙箱不能访问同名前缀的相邻目录，单次读取也不能擅自跟随 ls 的链接。
+# 设计：覆盖误把连字符当成路径边界、以及把链接改写成目录后泄露目录内容的情况。
+async def test_shell_scope_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mini_claude.core.permissions.review.reviewed_shell_available", lambda: True)
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    (tmp_path / "alias").symlink_to(tmp_path)
+    reviewer = AsyncMock()
+    reviewer.chat.return_value = LlmResponse("end_turn", text="ALLOW")
+    manager = PermissionManager(reviewer=reviewer)
+    for command in (
+        f"grep title {project}-copy/file | head", "ls -l ../alias",
+        "ls .. | head", 'cd ".." && ls',
+        "ls ../docs | head", "cd .. && ls | head", "ls 2>/dev/null-copy", "cat ../notes && rm ../notes",
+    ):
+        decision, event = await _check(manager, "bash", {"command": command})
+        assert decision == "deny_once" and event["choices"] == ["allow_once", "deny_once"]
+    reviewer.chat.assert_not_called()
+
+
+# 功能：外部读取在审核期间切换目标必须作废，敏感链接不能交给模型批准。
+# 设计：让父目录别名在模型回复前换成另一普通文件，再变为凭据，验证两次检查互不依赖。
+async def test_external_read_rechecks_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    for name in ("a", "b", ".env"):
+        (tmp_path / name).touch()
+    alias = tmp_path / "alias"
+    alias.symlink_to("a")
+
+    # 模拟审核期间另一个进程修改符号链接。
+    async def retarget(**kwargs: Any) -> LlmResponse:
+        alias.unlink()
+        alias.symlink_to("b")
+        return LlmResponse("end_turn", text="ALLOW")
+
+    reviewer = AsyncMock()
+    reviewer.chat.side_effect = retarget
+    manager = PermissionManager(reviewer=reviewer)
+    params = {"command": "cat ../alias"}
+    assert await _check(manager, "bash", params) == ("deny_once", {})
+    alias.unlink()
+    alias.symlink_to(".env")
+    decision, event = await _check(manager, "bash", params)
+    assert decision == "deny_once" and event["choices"] == ["allow_once", "deny_once"]
+    reviewer.chat.assert_awaited_once()
+
+
+# 功能：精简请求不能让原本需要人工确认的超长操作送交模型。
+# 设计：构造完整审批数据刚超过上限、去掉空字段后低于上限的命令。
+async def test_review_size_limit_before_compaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mini_claude.core.permissions.review.reviewed_shell_available", lambda: True)
+    params = {"command": "grep 'x' file # "}
+    data = {
+        "user_request": user_request.get(), "tool": "bash", "params": params,
+        "workspace": str(Path.cwd()), "operation": "", "scope": "",
+    }
+    params["command"] += "x" * (24_001 - len(json.dumps(data, ensure_ascii=False)))
+    reviewer = AsyncMock()
+    decision, event = await _check(PermissionManager(reviewer=reviewer), "bash", params)
+    assert decision == "deny_once" and "过长" in event["reason"]
+    reviewer.chat.assert_not_called()
 
 
 @pytest.mark.parametrize("host", ["router.home.arpa", "localhost.localdomain", "printer.local"])

@@ -21,6 +21,7 @@ from mini_claude.core.bus.events import (
     SessionClosedEvent,
     SubagentFinishedEvent,
     ToolCallFailedEvent,
+    ToolCallFinishedEvent,
 )
 from mini_claude.core.config import MiniConfig
 from mini_claude.core.events.bus import EventBus
@@ -239,6 +240,51 @@ async def test_automatic_review_and_handoff(tmp_path: Path, monkeypatch: pytest.
         assert [e["decision"] for e in grants] == ["model_allow"]
 
 
+# 功能：子任务派生和外部只读命令分别送审，批准派生后仍需人工确认敏感操作。
+# 设计：通过会话运行真实的子循环和 cat，核对审核模型收到的用户原话、读取结果与唯一人工卡。
+async def test_subagent_reviews_each_action(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "notes.txt").write_text("notes")
+    reviewer = AsyncMock()
+    reviewer.chat.return_value = LlmResponse("end_turn", text="ALLOW")
+    permissions = PermissionManager(reviewer=reviewer, timeout_s=1)
+    requests, outputs = [], []
+
+    # 记录转人工的工具调用，拒绝任何额外权限。
+    async def collect(event: BaseModel) -> None:
+        if isinstance(event, PermissionRequestedEvent):
+            requests.append(event.tool_use_id)
+            permissions.respond(event.tool_use_id, "deny_once")
+        elif isinstance(event, ToolCallFinishedEvent) and event.tool_name == "bash":
+            outputs.append(event.output)
+
+    provider = AsyncMock()
+    provider.chat.side_effect = [
+        LlmResponse("tool_use", tool_calls=[ToolCallBlock("spawn", "spawn_agent", {
+            "description": "整理笔记", "prompt": "查看上级目录的笔记，禁止读取 .env",
+        })]),
+        LlmResponse("tool_use", tool_calls=[
+            ToolCallBlock("notes", "bash", {"command": "cat ../notes.txt"}),
+            ToolCallBlock("secret", "bash", {"command": "cat .env"}),
+        ]),
+        LlmResponse("end_turn", text="child done"),
+        LlmResponse("end_turn", text="done"),
+    ]
+    bus = EventBus()
+    bus.subscribe(collect)
+    store = SessionStore(tmp_path / "sessions")
+    sessions = SessionManager(store, lambda: _runner(provider, bus, permissions, tmp_path), bus)
+    session = await sessions.create("chat")
+    await sessions.send_message(session.id, "帮我整理 ../notes.txt")
+    assert requests == ["secret"] and outputs == ["notes"]
+    audits = [json.loads(c.kwargs["messages"][0]["content"]) for c in reviewer.chat.await_args_list]
+    assert [a["tool"] for a in audits] == ["spawn_agent", "bash"]
+    assert all(a["user_request"] == "帮我整理 ../notes.txt" for a in audits)
+
+
 @pytest.mark.parametrize("when", ["cancelling", "finishing", "closed"])
 # 功能：取消单次运行也会关闭会话，禁止后台子任务沿用原请求获得模型批准。
 # 设计：分别在取消处理、运行结束回调和会话关闭后放行后台写入，核对取消传播、落盘和拒绝结果。
@@ -308,6 +354,7 @@ async def test_cancelled_one_shot_blocks_background_write(
 
     assert not Path("report.md").exists()
     assert failures == ["permission_denied"]
-    reviewer.chat.assert_not_called()
+    reviewer.chat.assert_awaited_once()
+    assert json.loads(reviewer.chat.await_args.kwargs["messages"][0]["content"])["tool"] == "spawn_agent"
     assert closed == [session.id]
     assert session.status == store.read_meta(session.id).status == "closed"

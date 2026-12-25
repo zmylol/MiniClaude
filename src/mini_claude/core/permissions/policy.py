@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from mini_claude.core.agents.loader import AgentProfileLoader
-from mini_claude.core.tools.builtin.bash import simple_read
+from mini_claude.core.tools.builtin.bash import read_scope, simple_read
 
 
 class PermissionDecision(StrEnum):
@@ -87,7 +87,7 @@ def param_preview(tool_name: str, params: dict[str, Any]) -> str:
 class Assessment:
     decision: PermissionDecision
     reason: str = ""
-    operation: str = ""  # 空值表示没有可复用的授权范围。
+    operation: str = ""  # 空值和 read_once 不能复用授权。
     scope: str = ""
     requires_user: bool = False
 
@@ -137,8 +137,14 @@ def assess(
         command = str(params.get("command", ""))
         if policy and any(re.search(pat, command) for pat in policy.deny_patterns):
             return Assessment(PermissionDecision.DENY)
-        read = simple_read(command, str(params.get("cwd", ".")))
+        cwd = str(params.get("cwd", "."))
+        read = simple_read(command, cwd)
         if read is None:
+            single = simple_read(command, cwd, once=True)
+            if single:
+                return Assessment(
+                    PermissionDecision.ASK, "按实际路径单次读取", "read_once", read_scope(single),
+                )
             if matches_outside_cwd(command):
                 return Assessment(PermissionDecision.ASK, "命令涉及目录切换或路径范围不明确")
             return Assessment(PermissionDecision.ASK, "无法确认命令仅在工作区内读取")

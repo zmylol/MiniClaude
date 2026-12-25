@@ -107,7 +107,7 @@ class PermissionManager:
 
         grant = Grant(str(Path.cwd()), tool_name, access.operation, access.scope)
         choices = ["allow_once", "deny_once"]
-        if access.operation and not access.requires_user:
+        if access.operation not in ("", "read_once") and not access.requires_user:
             # 旧整工具授权仅在可确认的简单只读 Bash 调用上沿用。
             if access.operation == "read" and self._always.get(tool_name) == "allow":
                 return True, "auto_allow"
