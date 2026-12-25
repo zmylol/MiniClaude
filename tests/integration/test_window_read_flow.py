@@ -112,7 +112,7 @@ async def test_window_read_approval_refresh_and_history(
         body = json.loads(request.content)
         request_bodies.append(body)
         content = body["messages"][-1]["content"]
-        if isinstance(content, str):
+        if content[0]["type"] == "text":
             block = {"type": "tool_use", "id": f"call_{len(request_bodies)}",
                      "name": "read_window", "input": TARGET}
             return _sse(block, "tool_use")

@@ -4,13 +4,13 @@ import asyncio
 import logging
 import re
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mini_claude.core.bus.events import StepFinishedEvent, StepStartedEvent
 from mini_claude.core.compact.playwright_snapshots import compact_playwright_snapshots
 from mini_claude.core.context import ExecutionContext
 from mini_claude.core.events.bus import EventBus
-from mini_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, STEP_BUDGET_HEADER, LLMProvider
+from mini_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, LLMProvider
 from mini_claude.core.llm.messages import without_tool_images
 from mini_claude.core.llm.types import ToolCallBlock
 from mini_claude.core.tools.base import ToolResult
@@ -106,23 +106,38 @@ def _execution_feedback(recent: list[list[_Observation]]) -> str:
     )
 
 
-# 在角色提示和记忆之后追加当前预算，最后一轮只允许基于已有证据回答。
-def _system_prompt(context: ExecutionContext) -> str:
+# 生成当前步骤的预算提醒，最后一轮只允许基于已有证据回答。
+def _step_budget(context: ExecutionContext) -> str:
     remaining = context.max_steps - context.step + 1
-    budget = f"Step {context.step}/{context.max_steps}. {remaining} remaining including this step. "
+    budget = f"Step {context.step}/{context.max_steps}. {remaining} remaining including this step."
     if remaining == 1:
-        budget += "Final answer only. Use the evidence already collected."
+        budget += " Final answer only. Use the evidence already collected."
     elif remaining == 2:
-        budget += "Last chance to use tools. Only request essential evidence or actions."
+        budget += " Last chance to use tools. Only request essential evidence or actions."
     elif remaining <= 5:
-        budget += "Avoid exploration. Focus on the core goal and reserve one step to answer."
-    else:
-        budget += "Reserve one step for the final answer."
-    budget += (
-        f" If you stop before achieving the goal, start your final answer with {_INCOMPLETE} "
-        "and explain what is done, what remains, and any blocker."
-    )
-    return context.system_prompt(DEFAULT_SYSTEM_PROMPT) + STEP_BUDGET_HEADER + budget
+        budget += " Avoid exploration. Focus on the core goal."
+    return "\n\n## Step budget\n" + budget
+
+
+# 在请求副本中按原位置重放本次运行的提醒，保留前缀且不写入会话历史。
+def _with_step_reminders(
+    messages: list[dict[str, Any]], reminders: dict[int, str],
+) -> list[dict[str, Any]]:
+    request = []
+    for index, message in enumerate(messages):
+        request.append(message)
+        if index not in reminders:
+            continue
+        note = {"type": "text", "text": reminders[index]}
+        if message["role"] == "assistant":
+            # 自动压缩后历史以助手确认结尾，提醒必须单独作为用户消息。
+            request.append({"role": "user", "content": [note]})
+        else:
+            content = message["content"]
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            request[-1] = {**message, "content": [*content, note]}
+    return request
 
 
 def _now() -> str:
@@ -154,6 +169,22 @@ class AgentLoop:
     async def run(self, context: ExecutionContext) -> None:
         recent: list[list[_Observation]] = []
         scripts_after_browser: int | None = None
+        reminders: dict[int, str] = {}
+        system = context.system_prompt(DEFAULT_SYSTEM_PROMPT) + (
+            "\n\nUse the step budget and any execution feedback in the final text block "
+            "of the latest user message. Ignore earlier step reminders. "
+            "Reserve one step for the final answer. "
+            f"If you give a final answer before achieving the goal, start it with {_INCOMPLETE} "
+            "and explain what is done, what remains, and any blocker."
+        )
+        if self._permission_manager and self._permission_manager.auto_review:
+            system += (
+                "\n\nWhen tools are available, proceed directly with routine tools. "
+                "Ask if user intent is unclear. "
+                "Prefer write_file for new files and Playwright for public web research. "
+                "Auto-reviewed shell commands are read-only and offline. Use system tools "
+                "and workspace paths. Do not retry denied actions through another tool."
+            )
         while not context.is_done():
             context.step += 1
             final_step = context.step >= context.max_steps
@@ -161,9 +192,6 @@ class AgentLoop:
                 StepStartedEvent(run_id=context.run_id, step=context.step, ts=_now())
             )
 
-            # 413 重试会就地替换截图，调用前判断是否需要隐藏异常正文及异常链。
-            request = compact_playwright_snapshots(context.messages)
-            has_images = any(without_tool_images(msg) != msg for msg in request)
             feedback = "" if final_step else _execution_feedback(recent)
             if not final_step and not feedback and (scripts_after_browser or 0) >= 2:
                 scripts_after_browser = None
@@ -172,15 +200,12 @@ class AgentLoop:
                     "For browser research, use playwright__browser_* and reuse page snapshots. "
                     "Use read_file and write_file for local material when available."
                 )
-            if (
-                not final_step and self._permission_manager and self._permission_manager.auto_review
-            ):
-                feedback += (
-                    "\n\nProceed directly with routine tools. Ask if user intent is unclear. "
-                    "Prefer write_file for new files and Playwright for public web research. "
-                    "Auto-reviewed shell commands are read-only and offline. Use system tools "
-                    "and workspace paths. Do not retry denied actions through another tool."
-                )
+            reminders[len(context.messages) - 1] = _step_budget(context) + feedback
+            request = _with_step_reminders(
+                compact_playwright_snapshots(context.messages), reminders,
+            )
+            # 413 重试会就地替换最后一条消息的截图，调用前记录原始状态。
+            last_has_images = without_tool_images(request[-1]) != request[-1]
             try:
                 response = await self._provider.chat(
                     messages=request,
@@ -188,12 +213,15 @@ class AgentLoop:
                     bus=self._bus,
                     run_id=context.run_id,
                     step=context.step,
-                    system=_system_prompt(context) + feedback,
+                    system=system,
                 )
             except asyncio.CancelledError:
                 context.mark_failed("cancelled")
                 raise
             except Exception as exc:
+                has_images = last_has_images or any(
+                    without_tool_images(msg) != msg for msg in request[:-1]
+                )
                 log.error(
                     "LLM call failed run_id=%s step=%d error=%s status=%s request_id=%s",
                     context.run_id, context.step, type(exc).__name__,
@@ -203,8 +231,10 @@ class AgentLoop:
                 context.mark_failed("llm_error")
                 break
             finally:
-                # 即使重试失败，也要同步最新的 413 错误或截图摘要，保留历史快照原文。
-                context.messages[-1] = without_tool_images(request[-1])
+                # 只回写最新工具结果的截图摘要或 413 错误，去掉请求末尾的临时提醒。
+                if last_has_images:
+                    last = without_tool_images(request[-1])
+                    context.messages[-1] = {**last, "content": last["content"][:-1]}
 
             # [observe] append assistant content blocks to context
             # thinking blocks must come first and be preserved verbatim for extended thinking mode
@@ -292,7 +322,8 @@ class AgentLoop:
                 and response.usage is not None
                 and response.usage.context_pct >= self._compact_threshold
             ):
-                await self._compactor.compact(context, self._provider)
+                if await self._compactor.compact(context, self._provider) is not None:
+                    reminders.clear()
 
             await self._bus.publish(
                 StepFinishedEvent(run_id=context.run_id, step=context.step, ts=_now())

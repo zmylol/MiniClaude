@@ -27,6 +27,7 @@ class _MockProvider:
         self._responses = iter(responses)
         self._exc = exc
         self.prompts: list[str] = []
+        self.reminders: list[str] = []
         self.schemas: list[list[dict[str, object]]] = []
 
     async def chat(
@@ -40,6 +41,9 @@ class _MockProvider:
         system: str | None = None,
     ) -> LlmResponse:
         self.prompts.append(system or "")
+        blocks = messages[-1]["content"]
+        assert messages[-1]["role"] == "user" and isinstance(blocks, list)
+        self.reminders.append(blocks[-1]["text"])
         self.schemas.append(tool_schemas)
         if self._exc is not None:
             raise self._exc
@@ -137,18 +141,20 @@ async def test_step_budget_and_final_answer() -> None:
     loop, _ = _make_loop(provider, registry)
     ctx = _ctx(max_steps=6)
     await loop.run(ctx)
-    for i, prompt in enumerate(provider.prompts, 1):
+    assert len(set(provider.prompts)) == 1
+    assert "## Step budget" not in provider.prompts[0]
+    for i, prompt in enumerate(provider.reminders, 1):
         assert f"Step {i}/6" in prompt
         assert f"{7 - i} remaining including this step" in prompt
-    assert "Avoid exploration" not in provider.prompts[0]
-    assert "Avoid exploration" in provider.prompts[1]
-    assert "Last chance to use tools" in provider.prompts[-2]
-    assert "Final answer only" in provider.prompts[-1]
+    assert "Avoid exploration" not in provider.reminders[0]
+    assert "Avoid exploration" in provider.reminders[1]
+    assert "Last chance to use tools" in provider.reminders[-2]
+    assert "Final answer only" in provider.reminders[-1]
     assert "read_window" in provider.prompts[0] and "playwright__" in provider.prompts[0]
     assert "cwd" in provider.prompts[0] and "greetings" in provider.prompts[0]
     assert provider.schemas == [registry.tool_schemas()] * 5 + [[]]
     assert (ctx.step, ctx.status, ctx.result) == (6, "success", "done")
-    assert "Step 6/6" not in str(ctx.messages)
+    assert "## Step budget" not in str(ctx.messages)
 
 
 @pytest.mark.parametrize(("name", "args", "outputs", "failed", "warn_at"), [
@@ -201,8 +207,9 @@ async def test_execution_feedback(
     loop, _ = _make_loop(provider, registry)
     ctx = _ctx(max_steps=100)
     await loop.run(ctx)
-    assert [i for i, prompt in enumerate(provider.prompts, 1) if "## Execution feedback" in prompt] == warn_at
-    assert all("private_result" not in prompt for prompt in provider.prompts)
+    assert len(set(provider.prompts)) == 1
+    assert [i for i, prompt in enumerate(provider.reminders, 1) if "## Execution feedback" in prompt] == warn_at
+    assert all("private_result" not in prompt for prompt in provider.prompts + provider.reminders)
     assert "## Execution feedback" not in str(ctx.messages)
     assert ctx.status == "success" and ctx.step == len(calls) + 1
 
@@ -227,8 +234,9 @@ async def test_window_feedback_compares_images(changed: bool) -> None:
     ])
     loop, _ = _make_loop(provider, registry)
     await loop.run(_ctx())
-    assert ("## Execution feedback" in provider.prompts[-1]) == (not changed)
-    assert "secret" not in provider.prompts[-1] and "private_app" not in provider.prompts[-1]
+    assert ("## Execution feedback" in provider.reminders[-1]) == (not changed)
+    for text in (provider.prompts[-1], provider.reminders[-1]):
+        assert "secret" not in text and "private_app" not in text
 
 
 # 功能：单步任务禁止执行工具，即使模型无视限制也不能产生副作用
@@ -257,7 +265,7 @@ async def test_incomplete_final_answer_with_override() -> None:
     ctx.system_prompt_override = "Custom role"
     await loop.run(ctx)
     assert provider.prompts[0].startswith("Custom role")
-    assert "Step 1/1" in provider.prompts[0] and "[未完成]" in provider.prompts[0]
+    assert "Step 1/1" in provider.reminders[0] and "[未完成]" in provider.prompts[0]
     assert (ctx.status, ctx.reason, ctx.result) == ("failed", "exceeded_max_steps", partial)
 
 
@@ -454,6 +462,6 @@ async def test_browser_script_feedback(use_browser: bool, batch: bool) -> None:
         registry.register(tool)
     loop, _ = _make_loop(provider, registry)
     await loop.run(_ctx(max_steps=10))
-    reminders = [i for i, p in enumerate(provider.prompts, 1) if "## Execution feedback" in p]
+    reminders = [i for i, p in enumerate(provider.reminders, 1) if "## Execution feedback" in p]
     assert reminders == ([3 if batch else 4] if use_browser else [])
-    assert all("private_" not in p for p in provider.prompts)
+    assert all("private_" not in p for p in provider.prompts + provider.reminders)

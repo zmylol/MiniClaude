@@ -280,7 +280,10 @@ async def test_session_history_and_notes_injected(tmp_path: Path) -> None:
 
     await runner.run_and_capture("remember python", run_id="run-new", session=session, store=store)
 
-    assert provider.messages == [{"role": "user", "content": "remember python"}]
+    message, = provider.messages
+    assert message["role"] == "user"
+    assert message["content"][0] == {"type": "text", "text": "remember python"}
+    assert "## Step budget" not in str(store.read_messages(session.id))
     assert provider.system is not None
     assert "Python 3.12" in provider.system
     assert (store.runs_dir("sess-1") / "run-new" / "events.jsonl").exists()
@@ -466,10 +469,11 @@ async def test_progress_during_subagent_approval(
 
     # 在后台分支完成前保留主任务，确保前后台均有同样的汇报机会。
     async def reply(*, messages: list[dict[str, Any]], run_id: str, step: int, **_: Any) -> LlmResponse:
-        goal = messages[0]["content"]
         if run_id == "r:progress":
             reported.set()
-        elif step == 1:
+            return LlmResponse(stop_reason="end_turn", text="完成")
+        goal = messages[0]["content"][0]["text"]
+        if step == 1:
             if goal == "写入":
                 tool = ToolCallBlock("write", "write_file", {
                     "path": str(tmp_path / "result"), "content": "ok",
@@ -585,6 +589,9 @@ async def test_resume_after_screenshot_and_auto_compaction(
                 stop_reason="tool_use", text="The screenshot says 3842.",
                 tool_calls=[ToolCallBlock("list", "task_list", {})], usage=high_usage,
             )
+        assert [msg["role"] for msg in messages] == ["user", "assistant", "user"]
+        assert str(messages).count("## Step budget") == 1
+        assert "Step 3/5" in messages[-1]["content"][-1]["text"]
         return LlmResponse(stop_reason="end_turn", text="3842")
 
     provider = AsyncMock()
@@ -602,8 +609,9 @@ async def test_resume_after_screenshot_and_auto_compaction(
         "repeat the last answer", session=session, store=reopened,
     )
     assert next_provider.messages[0] == {"role": "user", "content": "The window showed 3842."}
-    assert next_provider.messages[-2:] == [
-        {"role": "assistant", "content": [{"type": "text", "text": "3842"}]},
-        {"role": "user", "content": "repeat the last answer"},
-    ]
+    answer, question = next_provider.messages[-2:]
+    assert answer == {"role": "assistant", "content": [{"type": "text", "text": "3842"}]}
+    assert question["role"] == "user"
+    assert question["content"][0] == {"type": "text", "text": "repeat the last answer"}
+    assert "## Step budget" not in str(reopened.read_messages(session.id))
     assert all(pixels not in file.read_text() for file in tmp_path.rglob("*") if file.is_file())

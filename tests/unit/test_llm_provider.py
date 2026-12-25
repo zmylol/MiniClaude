@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -12,10 +13,11 @@ import pytest
 from pydantic import BaseModel
 
 from mini_claude.core.bus.events import LlmProgressEvent, LlmTokenEvent, LlmUsageEvent
+from mini_claude.core.config import MiniConfig
 from mini_claude.core.events.bus import EventBus
-from mini_claude.core.llm.base import STEP_BUDGET_HEADER
 from mini_claude.core.llm.provider import AnthropicProvider
 from mini_claude.core.llm.types import LlmResponse
+from mini_claude.core.runner import AgentRunner
 from mini_claude.core.trace.provider import TracingProvider
 
 # --- helpers -----------------------------------------------------------------
@@ -123,22 +125,46 @@ async def test_progress_token_limit_is_per_request() -> None:
     assert [call.kwargs["max_tokens"] for call in client.messages.stream.call_args_list] == [256, 8192]
 
 
-# 功能：每轮步数变化不影响静态提示词的缓存，最后一轮不发送工具定义
-# 设计：捕获发给 SDK 的两轮请求，比较系统提示断点和动态预算
-async def test_budget_outside_cached_system_prompt() -> None:
-    provider, client = _make_provider()
-    for step in (1, 2):
-        await provider.chat(
-            [], [], EventBus(), "run", step=step,
-            system=f"Static instructions{STEP_BUDGET_HEADER}Step {step}/2",
-        )
-    first, last = [call.kwargs for call in client.messages.stream.call_args_list]
-    assert first["system"][0] == last["system"][0] == {
-        "type": "text", "text": "Static instructions", "cache_control": {"type": "ephemeral"},
-    }
-    assert first["system"][1] != last["system"][1]
-    assert last["system"][1] == {"type": "text", "text": f"{STEP_BUDGET_HEADER}Step 2/2"}
-    assert "tools" not in last
+# 功能：主任务和子任务各自复用完整请求前缀，批量工具结果后仍能收到最新预算。
+# 设计：真实派生 executor，逐次复制 SDK 入参，防止共享可变列表让历史前缀断言误通过。
+async def test_budget_preserves_parent_and_child_prefixes(tmp_path: Path) -> None:
+    provider, client = _make_provider(model="deepseek-flash")
+    spawn = SimpleNamespace(type="tool_use", name="spawn_agent", id="spawn", input={
+        "description": "执行", "prompt": "检查任务", "subagent_type": "executor",
+    })
+    a, b, c, d = [
+        SimpleNamespace(type="tool_use", name="task_list", id=uid, input={})
+        for uid in "abcd"
+    ]
+    replies = iter([[spawn], [a, b], [c], [], [d], []])
+    requests = []
+
+    # 依次返回主任务派生、子任务执行和主任务收尾的模型响应。
+    def reply(**kwargs: Any) -> FakeStream:
+        requests.append(deepcopy(kwargs))
+        calls = next(replies)
+        if calls:
+            return FakeStream([], _make_final("tool_use", calls))
+        return FakeStream(["done"], _make_final())
+
+    client.messages.stream.side_effect = reply
+    config = MiniConfig()
+    config.agent.max_steps = 8
+    runner = AgentRunner(config, provider=provider, runs_dir=tmp_path)
+    outcome = await runner.run_and_capture("派生任务")
+    assert outcome.status == "success"
+    main, child, child2, child3, main2, main3 = requests
+    assert main["system"] != child["system"]
+    for first, second, third in ((main, main2, main3), (child, child2, child3)):
+        assert first["system"] == second["system"] == third["system"]
+        assert first["system"][0]["cache_control"] == {"type": "ephemeral"}
+        assert first["tools"] == second["tools"] == third["tools"]
+        for step, (prev, curr) in enumerate(((first, second), (second, third)), 2):
+            assert curr["messages"][:-2] == prev["messages"]
+            blocks = curr["messages"][-1]["content"]
+            assert all(block["type"] == "tool_result" for block in blocks[:-1])
+            assert f"Step {step}/8" in blocks[-1]["text"]
+    assert [b["tool_use_id"] for b in child2["messages"][-1]["content"][:-1]] == ["a", "b"]
 
 
 # 功能：验证每次 chat 调用都发布携带模型名和路由策略的 llm.model_selected 事件

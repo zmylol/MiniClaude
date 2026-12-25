@@ -18,7 +18,7 @@ from mini_claude.core.bus.events import (
     LlmUsageEvent,
 )
 from mini_claude.core.events.bus import EventBus
-from mini_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, STEP_BUDGET_HEADER
+from mini_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT
 from mini_claude.core.llm.messages import without_tool_images
 from mini_claude.core.llm.types import LlmResponse, ToolCallBlock, UsageStats
 
@@ -113,17 +113,13 @@ class AnthropicProvider:
             LlmModelSelectedEvent(run_id=run_id, model=self._model, strategy="static", ts=_now())
         )
 
-        # 每轮变化的预算放在缓存断点之后，复用角色提示和项目上下文。
-        parts = (system or DEFAULT_SYSTEM_PROMPT).rsplit(STEP_BUDGET_HEADER, 1)
         system_blocks: list[dict[str, object]] = [
             {
                 "type": "text",
-                "text": parts[0],
+                "text": system or DEFAULT_SYSTEM_PROMPT,
                 "cache_control": {"type": "ephemeral"},
             },
         ]
-        if len(parts) == 2:
-            system_blocks.append({"type": "text", "text": STEP_BUDGET_HEADER + parts[1]})
 
         tools: list[dict[str, object]] = list(tool_schemas)
         if tools:

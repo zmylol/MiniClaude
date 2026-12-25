@@ -82,6 +82,7 @@ async def test_snapshot_request_and_fallback(tmp_path: Path, retry_failed: bool)
     assert ctx.messages[2]["content"][0]["content"] == _snapshot(1)
     assert ctx.messages[4]["content"][1]["is_error"]
     assert ctx.messages[4]["content"][1]["content"] == "413"
+    assert "## Step budget" not in str(ctx.messages)
 
 
 # 功能：再次对话时复用旧任务内部的去重效果，两个目标各自保留最新快照。

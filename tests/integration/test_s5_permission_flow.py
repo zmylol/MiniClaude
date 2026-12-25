@@ -209,7 +209,7 @@ async def test_automatic_review_and_handoff(tmp_path: Path, monkeypatch: pytest.
 
     # 模拟主模型在每个会话中先新建再尝试覆盖同名报告。
     async def plan(messages, **kwargs):
-        name = messages[0]["content"]
+        name = messages[0]["content"][0]["text"]
         if kwargs["step"] == 1:
             return LlmResponse("tool_use", tool_calls=[
                 ToolCallBlock(name + text, "write_file", {"path": name, "content": text})
