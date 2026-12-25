@@ -141,8 +141,8 @@ class BashTool(BaseTool):
             sandboxed = read is None and bool(params.get("_reviewed"))
             if read:
                 directory, argv = read
-                proc = await asyncio.create_subprocess_exec(
-                    *argv, cwd=directory, stdin=asyncio.subprocess.DEVNULL,
+                spawn = asyncio.create_subprocess_exec(
+                    *argv, cwd=directory, start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                 )
@@ -150,7 +150,7 @@ class BashTool(BaseTool):
                 if not reviewed_shell_available():
                     raise PermissionError("Model-approved shell requires macOS sandbox-exec")
                 # macOS 的 dash 用管道传递 here-document，无需授予任何临时文件写权限。
-                proc = await asyncio.create_subprocess_exec(
+                spawn = asyncio.create_subprocess_exec(
                     _SANDBOX, "-D", f"WORKSPACE={Path.cwd()}", "-p", _PROFILE,
                     "/bin/dash", "-c", command, start_new_session=True,
                     cwd=p.cwd, stdin=asyncio.subprocess.DEVNULL,
@@ -161,24 +161,26 @@ class BashTool(BaseTool):
                     },
                 )
             else:
-                proc = await asyncio.create_subprocess_shell(
-                    command, cwd=p.cwd, stdin=asyncio.subprocess.DEVNULL,
+                spawn = asyncio.create_subprocess_shell(
+                    command, cwd=p.cwd, start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                 )
+            # 管道建立期间也可能收到取消，等到取得进程号才能回收整个进程组。
+            starting = asyncio.create_task(spawn)
             try:
+                proc = await asyncio.shield(starting)
                 stdout_bytes, _ = await asyncio.wait_for(
                     proc.communicate(), timeout=timeout
                 )
             except (TimeoutError, asyncio.CancelledError) as exc:
-                if sandboxed:
-                    # 同时结束管道中的进程，避免子进程持有输出描述符阻止取消。
-                    with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                elif isinstance(exc, TimeoutError):
-                    proc.kill()
-                else:
-                    raise
+                try:
+                    proc = await starting
+                except Exception:
+                    raise exc
+                # 同时结束管道中的进程，避免取消工具后命令仍在执行。
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
                 await proc.communicate()
                 if isinstance(exc, asyncio.CancelledError):
                     raise

@@ -1,6 +1,9 @@
 import asyncio
+import os
+import signal
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -63,27 +66,50 @@ test $? -eq 0 && grep 测试 input.txt | sed 's/测试/ok/'
     assert list((root / "workspace").iterdir()) == [root / "workspace/input.txt"]
 
 
-# 功能：取消沙箱命令时子进程随任务退出，不在工作区遗留文件。
-# 设计：在实际进程启动后触发取消，断言调用方收到取消异常时进程已回收。
-@pytest.mark.skipif(not bash.reviewed_shell_available(), reason="仅 macOS 提供 sandbox-exec")
-async def test_reviewed_shell_cancel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mode", ["reviewed", "manual", "read", "starting"])
+# 功能：取消命令时回收沙箱、手动批准的 Shell 和直接读取的进程。
+# 设计：在进程句柄返回前后分别取消，使用管道和阻塞读取确认工具退出前已回收子进程。
+async def test_bash_cancel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    if mode == "reviewed" and not bash.reviewed_shell_available():
+        pytest.skip("仅 macOS 提供 sandbox-exec")
     monkeypatch.chdir(tmp_path)
-    spawn = asyncio.create_subprocess_exec
+    command = "sleep 2 | cat"
+    if mode == "read":
+        os.mkfifo("pipe")
+        command = "cat pipe"
+    manual = mode in ("manual", "starting")
+    method = "create_subprocess_shell" if manual else "create_subprocess_exec"
+    spawn = asyncio.create_subprocess_shell if manual else asyncio.create_subprocess_exec
     started: asyncio.Future[asyncio.subprocess.Process] = asyncio.get_running_loop().create_future()
+    ready = asyncio.Event()
 
-    # 记录当前沙箱进程，以进程创建完成为确定的取消时间点。
+    # 记录当前命令进程，以进程创建完成为确定的取消时间点。
     async def record(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
         proc = await spawn(*args, **kwargs)
         started.set_result(proc)
+        if mode == "starting":
+            await ready.wait()
         return proc
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", record)
-    task = asyncio.create_task(bash.BashTool().invoke({"command": "sleep 2", "_reviewed": True}))
+    monkeypatch.setattr(asyncio, method, record)
+    task = asyncio.create_task(bash.BashTool().invoke({
+        "command": command, "_reviewed": mode == "reviewed",
+    }))
     proc = await asyncio.wait_for(started, 2)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert proc.returncode is not None
+    try:
+        with patch.object(os, "killpg", wraps=os.killpg) as kill_group:
+            task.cancel()
+            ready.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            kill_group.assert_called_once_with(proc.pid, signal.SIGKILL)
+        assert proc.returncode is not None
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+    if mode == "read":
+        Path("pipe").unlink()
     assert not list(tmp_path.iterdir())
 
 
