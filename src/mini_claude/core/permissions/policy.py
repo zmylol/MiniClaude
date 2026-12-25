@@ -47,6 +47,7 @@ DEFAULT_POLICIES: dict[str, ToolPolicy] = {
     "write_file": ToolPolicy(default=PermissionDecision.ASK),
     "read_file":  ToolPolicy(default=PermissionDecision.ALLOW),
     "list_dir":   ToolPolicy(default=PermissionDecision.ALLOW),
+    "search_tools": ToolPolicy(default=PermissionDecision.ALLOW),
     "note_save":  ToolPolicy(default=PermissionDecision.ALLOW),
     **{name: ToolPolicy(default=PermissionDecision.ALLOW) for name in (
         "task_create", "task_update", "task_list", "task_get", "agent_result",

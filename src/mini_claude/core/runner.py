@@ -34,6 +34,7 @@ from mini_claude.core.tools.builtin import (
     NoteSaveTool,
     ReadFileTool,
     ReadWindowTool,
+    SearchToolsTool,
     TaskCreateTool,
     TaskGetTool,
     TaskListTool,
@@ -141,9 +142,12 @@ class AgentRunner:
             if _ok("agent_result"):
                 registry.register(AgentResultTool(background_tasks))
         if self._mcp_manager is not None:
+            defer_mcp = self._config.llm.default_model == "deepseek-flash" and _ok("search_tools")
             for mcp_tool in self._mcp_manager.get_tools(resources):
                 if _ok(mcp_tool.name):
-                    registry.register(mcp_tool)
+                    registry.register(mcp_tool, defer_loading=defer_mcp)
+            if catalog := registry.deferred_catalog():
+                registry.register(SearchToolsTool(catalog))
         return registry
 
     # 执行一次完整的 agent run（委托给 run_and_capture，忽略返回值）

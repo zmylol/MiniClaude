@@ -49,7 +49,10 @@ def test_eager_tools(tmp_path: Path, model: str, allowed: list[str] | None) -> N
     assert all("defer_loading" not in schema for schema in schemas)
     names = [schema["name"] for schema in schemas]
     assert "search_tools" not in names
-    assert names == allowed if allowed else "web__open" in names
+    if allowed:
+        assert names == allowed
+    else:
+        assert "web__open" in names
 
 
 # 功能：搜索只暴露技能允许的 MCP 工具，搜索权限不传递给工具本身。
@@ -58,8 +61,9 @@ async def test_search_is_scoped(tmp_path: Path) -> None:
     registry = _registry(tmp_path, allowed=["search_tools", "read_file", "web__open"])
     tools = {s["name"]: s for s in registry.tool_schemas()}
     assert "defer_loading" not in tools["read_file"]
-    assert "web__open" in tools["search_tools"]["description"]
-    assert "web__open_tab" not in tools["search_tools"]["description"]
+    description = tools["search_tools"]["description"]
+    assert isinstance(description, str)
+    assert "web__open" in description and "web__open_tab" not in description
     assert evaluate("search_tools", {}) == PermissionDecision.ALLOW
     assert evaluate("web__open", {}) == PermissionDecision.ASK
     for query in ("web", "VISIT url"):

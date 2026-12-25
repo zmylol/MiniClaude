@@ -5,6 +5,26 @@ from typing import Any
 from mini_claude.core.tools.base import image_summary
 
 
+# 切换模型或工具目录后，仅在回放副本中剔除失效引用，保留调用与结果的配对。
+def filter_tool_references(message: dict[str, Any], available: set[str]) -> dict[str, Any]:
+    blocks = message.get("content")
+    if message.get("role") != "user" or not isinstance(blocks, list):
+        return message
+
+    filtered = blocks.copy()
+    for index, block in enumerate(blocks):
+        result = block.get("content")
+        if block.get("type") != "tool_result" or not isinstance(result, list):
+            continue
+        kept = [
+            item for item in result
+            if item["type"] != "tool_reference" or item["tool_name"] in available
+        ]
+        if len(kept) != len(result):
+            filtered[index] = {**block, "content": kept or "No matching tools available to load."}
+    return {**message, "content": filtered}
+
+
 # 用文字摘要或传图错误替换图片结果，保留工具 ID 并保持原始消息不变。
 def without_tool_images(message: dict[str, Any], *, error: str | None = None) -> dict[str, Any]:
     blocks = message.get("content")

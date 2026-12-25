@@ -108,6 +108,7 @@ class AnthropicProvider:
         step: int = 0,
         system: str | None = None,
         max_tokens: int | None = None,
+        disable_tools: bool = False,
     ) -> LlmResponse:
         await bus.publish(
             LlmModelSelectedEvent(run_id=run_id, model=self._model, strategy="static", ts=_now())
@@ -135,6 +136,8 @@ class AnthropicProvider:
         }
         if tools:
             kwargs["tools"] = tools
+            if disable_tools:
+                kwargs["tool_choice"] = {"type": "none"}
 
         retry_delays = iter(_STREAM_RETRY_DELAYS)
         displayed = ""

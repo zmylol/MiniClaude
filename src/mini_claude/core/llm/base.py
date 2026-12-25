@@ -40,4 +40,5 @@ class LLMProvider(Protocol):
         step: int = 0,
         system: str | None = None,
         max_tokens: int | None = None,
+        disable_tools: bool = False,
     ) -> LlmResponse: ...

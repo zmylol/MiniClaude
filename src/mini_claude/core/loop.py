@@ -12,7 +12,7 @@ from mini_claude.core.compact.playwright_snapshots import compact_playwright_sna
 from mini_claude.core.context import ExecutionContext
 from mini_claude.core.events.bus import EventBus
 from mini_claude.core.llm.base import DEFAULT_SYSTEM_PROMPT, LLMProvider
-from mini_claude.core.llm.messages import without_tool_images
+from mini_claude.core.llm.messages import filter_tool_references, without_tool_images
 from mini_claude.core.llm.types import ToolCallBlock
 from mini_claude.core.tools.base import ToolResult
 from mini_claude.core.tools.builtin.bash import simple_read
@@ -184,6 +184,12 @@ class AgentLoop:
         recent: list[list[_Observation]] = []
         scripts_after_browser: int | None = None
         reminders: dict[int, str] = {}
+        schemas = self._registry.tool_schemas()
+        deferred_names = set(self._registry.deferred_catalog())
+        if context.prefill_messages:
+            context.messages = [
+                filter_tool_references(message, deferred_names) for message in context.messages
+            ]
         background = self._background_tasks if self._registry.get("agent_result") else None
         system = context.system_prompt(DEFAULT_SYSTEM_PROMPT) + (
             "\n\nUse the step budget and any execution feedback in the final text block "
@@ -240,14 +246,19 @@ class AgentLoop:
             )
             # 413 重试会就地替换最后一条消息的截图，调用前记录原始状态。
             last_has_images = without_tool_images(request[-1]) != request[-1]
+            # 最后一步禁止调用，但历史中的工具引用仍需顶层声明。
+            limits: dict[str, Any] = {}
+            if final_step and deferred_names:
+                limits["disable_tools"] = True
             try:
                 response = await self._provider.chat(
                     messages=request,
-                    tool_schemas=[] if final_step else self._registry.tool_schemas(),
+                    tool_schemas=[] if final_step and not deferred_names else schemas,
                     bus=self._bus,
                     run_id=context.run_id,
                     step=context.step,
                     system=system,
+                    **limits,
                 )
             except asyncio.CancelledError:
                 context.mark_failed("cancelled")
@@ -331,7 +342,7 @@ class AgentLoop:
                             scripts_after_browser += 1
                         else:
                             scripts_after_browser = None
-                    if result.content_blocks:
+                    if any(block["type"] == "image" for block in result.content_blocks or ()):
                         received_images = True
                     observation = _observe(tc, result)
                     if observation is not None:

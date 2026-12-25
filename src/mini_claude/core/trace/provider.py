@@ -41,6 +41,7 @@ class TracingProvider:
         step: int = 0,
         system: str | None = None,
         max_tokens: int | None = None,
+        disable_tools: bool = False,
     ) -> LlmResponse:
         call_data: dict[str, Any]
         if self._include_payload:
@@ -55,6 +56,8 @@ class TracingProvider:
                 "tool_count": len(tool_schemas),
             }
 
+        if disable_tools:
+            call_data["disable_tools"] = True
         self._trace.emit(
             TraceRecord(
                 ts=_now(),
@@ -69,6 +72,8 @@ class TracingProvider:
 
         t0 = time.monotonic()
         limits: dict[str, Any] = {} if max_tokens is None else {"max_tokens": max_tokens}
+        if disable_tools:
+            limits["disable_tools"] = True
         result = await self._inner.chat(
             messages, tool_schemas, bus, run_id, step=step, system=system, **limits
         )

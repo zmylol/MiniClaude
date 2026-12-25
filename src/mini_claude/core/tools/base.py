@@ -22,7 +22,7 @@ class ToolResult:
     is_error: bool = False
     # 仅用于错误分类，工具须显式抛出 RetryableToolError 才允许自动重试。
     error_type: str | None = None
-    # 仅在图文结果中设置；content 保留为可展示的简短说明。
+    # 图文结果或工具引用使用结构化块，content 保留为可展示的简短说明。
     content_blocks: list[dict[str, Any]] | None = None
 
 
