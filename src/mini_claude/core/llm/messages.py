@@ -43,3 +43,18 @@ def without_tool_images(message: dict[str, Any], *, error: str | None = None) ->
         if error is not None:
             safe_blocks[index].update(content=error, is_error=True)
     return {**message, "content": safe_blocks}
+
+
+# 请求过大时只替换本轮的图片结果，回写错误以便重试和后续会话都能看到。
+def drop_oversize_images(messages: list[dict[str, Any]]) -> bool:
+    if not messages:
+        return False
+    last = without_tool_images(
+        messages[-1],
+        error="Images could not be delivered: the request exceeded the size limit. "
+        "Ask the user to reduce the window size or request one image at a time.",
+    )
+    if last == messages[-1]:
+        return False
+    messages[-1] = last
+    return True

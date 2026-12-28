@@ -115,6 +115,21 @@ async def _chat(
 # --- tests -------------------------------------------------------------------
 
 
+# 功能：切回 Anthropic 后跳过第三方接口的专用推理字段，保留原有签名思考块。
+# 设计：检查 SDK 实收的历史和调用前后的原始列表，避免污染同一会话的后续请求。
+async def test_replay_skips_openai_reasoning() -> None:
+    provider, client = _make_provider()
+    blocks = [
+        {"type": "reasoning_content", "reasoning_content": "old"},
+        {"type": "thinking", "thinking": "thought", "signature": "sig"},
+        {"type": "text", "text": "ok"},
+    ]
+    history: list[dict[str, Any]] = [{"role": "assistant", "content": blocks}]
+    await _chat(provider, history)
+    assert client.messages.stream.call_args.kwargs["messages"][0]["content"] == blocks[1:]
+    assert history[0]["content"] == blocks and len(blocks) == 3
+
+
 # 功能：异步汇报的输出上限经追踪层传到 SDK，主请求仍沿用默认上限。
 # 设计：复用同一个 provider 依次发起两种请求，核对 SDK 实收参数，防止预算串到下一次调用。
 async def test_progress_token_limit_is_per_request() -> None:

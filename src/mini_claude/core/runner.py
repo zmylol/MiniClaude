@@ -15,8 +15,7 @@ from mini_claude.core.config import MiniConfig
 from mini_claude.core.context import ExecutionContext
 from mini_claude.core.events.bus import EventBus, EventHandler
 from mini_claude.core.events.writer import EventWriter
-from mini_claude.core.llm.base import LLMProvider
-from mini_claude.core.llm.provider import AnthropicProvider
+from mini_claude.core.llm import LLMProvider, create_provider
 from mini_claude.core.loop import AgentLoop
 from mini_claude.core.mcp.server import McpServerManager
 from mini_claude.core.memory.auto import load_memory
@@ -145,7 +144,8 @@ class AgentRunner:
         if self._mcp_manager is not None:
             # 首次使用需要依次搜索、调用和回答，短预算下直接提供工具。
             defer_mcp = (
-                self._config.llm.default_model == "deepseek-flash"
+                self._config.llm.provider == "anthropic"
+                and self._config.llm.default_model == "deepseek-flash"
                 and self._config.agent.max_steps >= 3
                 and _ok(SearchToolsTool.name)
             )
@@ -208,9 +208,7 @@ class AgentRunner:
 
             cancelled = False
             try:
-                provider: LLMProvider = self._provider or AnthropicProvider(
-                    self._config.llm.default_model
-                )
+                provider = self._provider or create_provider(self._config.llm)
                 if self._trace is not None:
                     provider = TracingProvider(
                         provider,

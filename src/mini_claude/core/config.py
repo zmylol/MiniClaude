@@ -15,7 +15,7 @@ _DEFAULT_LOG_FILE = "~/.mini/logs/core.log"
 _DEFAULT_LOG_FORMAT = "text"
 _DEFAULT_CONFIG_PATH = "~/.mini/config.toml"
 _DEFAULT_MAX_STEPS = 20
-_DEFAULT_MODEL = "claude-sonnet-4-6"
+_DEFAULT_MODELS = {"anthropic": "claude-sonnet-4-6", "openai": "gpt-4.1-mini"}
 _DEFAULT_TRACE_FILE = "~/.mini/traces/daemon.jsonl"
 
 
@@ -33,8 +33,9 @@ class AgentConfig:
 
 @dataclass
 class LlmConfig:
-    default_model: str = _DEFAULT_MODEL
+    default_model: str = _DEFAULT_MODELS["anthropic"]
     router: str = "static"  # "static" | "rule_based" (S4) | "cost_budget" (S6)
+    provider: str = "anthropic"
 
 
 @dataclass
@@ -104,6 +105,7 @@ def get_config() -> MiniConfig:
             Path(".mini/config.toml"),
         ]
 
+    model_configured = "MINI_LLM_DEFAULT_MODEL" in os.environ
     for config_path in config_paths:
         if config_path.exists():
             try:
@@ -112,9 +114,19 @@ def get_config() -> MiniConfig:
             except tomllib.TOMLDecodeError as e:
                 raise SystemExit(f"Config parse error ({config_path}): {e}") from e
             _apply_toml(config, data)
+            model_configured |= "default_model" in data.get("llm", {})
 
     _apply_env(config)
+    if not model_configured:
+        config.llm.default_model = _DEFAULT_MODELS[config.llm.provider]
     return config
+
+
+# 校验模型接口名称，错误信息指明实际配置来源。
+def _llm_provider(value: object, key: str) -> str:
+    if not isinstance(value, str) or value not in _DEFAULT_MODELS:
+        raise SystemExit(f"Config error: {key} must be anthropic or openai")
+    return value
 
 
 # 将已解析的 TOML 根表写入 config；未知小节或类型错误时退出进程
@@ -172,9 +184,11 @@ def _apply_toml(config: MiniConfig, data: dict[str, Any]) -> None:
         llm = data["llm"]
         if not isinstance(llm, dict):
             raise SystemExit("Config error: [llm] must be a table")
-        unknown_llm: set[str] = set(llm.keys()) - {"default_model", "router"}
+        unknown_llm: set[str] = set(llm.keys()) - {"default_model", "router", "provider"}
         if unknown_llm:
             raise SystemExit(f"Unknown [llm] keys: {', '.join(sorted(unknown_llm))}")
+        if "provider" in llm:
+            config.llm.provider = _llm_provider(llm["provider"], "llm.provider")
         if "default_model" in llm:
             val = llm["default_model"]
             if not isinstance(val, str):
@@ -339,6 +353,10 @@ def _apply_env(config: MiniConfig) -> None:
             raise SystemExit(
                 f"Config error: MINI_MAX_STEPS must be an integer, got: {max_steps_str!r}"
             )
+
+    provider = os.environ.get("MINI_LLM_PROVIDER")
+    if provider is not None:
+        config.llm.provider = _llm_provider(provider, "MINI_LLM_PROVIDER")
 
     default_model = os.environ.get("MINI_LLM_DEFAULT_MODEL")
     if default_model is not None:

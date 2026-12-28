@@ -38,7 +38,7 @@ from mini_claude.core.bus.envelope import EventPushEnvelope
 from mini_claude.core.bus.events import SessionClosedEvent
 from mini_claude.core.config import MiniConfig, get_config
 from mini_claude.core.events.bus import EventBus
-from mini_claude.core.llm.provider import AnthropicProvider
+from mini_claude.core.llm import create_provider
 from mini_claude.core.logging_setup import setup_logging
 from mini_claude.core.mcp.server import McpServerManager
 from mini_claude.core.permissions.manager import PermissionManager
@@ -226,7 +226,7 @@ class CoreApp:
             self._bus.subscribe(self._trace_event_handler)
 
         policy_file = Path("~/.mini/policy.toml").expanduser()
-        auxiliary_provider = AnthropicProvider(self._config.llm.default_model)
+        auxiliary_provider = create_provider(self._config.llm)
         reviewer = self._config.permission.reviewer
         self._permission_manager = PermissionManager(
             policy_file=policy_file,

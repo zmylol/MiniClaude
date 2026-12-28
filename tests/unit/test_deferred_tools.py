@@ -25,9 +25,10 @@ from mini_claude.core.tools.registry import ToolRegistry
 # 用两个同前缀工具检查精确搜索、描述匹配和白名单隔离。
 def _registry(
     tmp_path: Path, model: str = "deepseek-flash", allowed: list[str] | None = None,
-    *, max_steps: int = 3,
+    *, max_steps: int = 3, provider: str = "anthropic",
 ) -> ToolRegistry:
     config = MiniConfig()
+    config.llm.provider = provider
     config.llm.default_model = model
     config.agent.max_steps = max_steps
     manager = Mock(spec=McpServerManager)
@@ -59,10 +60,11 @@ def test_eager_tools(tmp_path: Path, model: str, allowed: list[str] | None) -> N
         assert "web__open" in names
 
 
-# 功能：仅剩一次工具机会时，Flash 仍能直接使用 MCP。
-# 设计：两步预算须留一步回答，断言首步工具定义直接可用。
-def test_short_budget_keeps_mcp_available(tmp_path: Path) -> None:
-    schemas = _registry(tmp_path, max_steps=2).tool_schemas()
+@pytest.mark.parametrize(("provider", "steps"), [("anthropic", 2), ("openai", 3)])
+# 功能：仅剩一次工具机会或使用 OpenAI 接口时，Flash 仍能直接使用 MCP。
+# 设计：固定模型名，分别排除步数预算和接口不支持延迟加载的情况。
+def test_flash_eager_mcp(tmp_path: Path, provider: str, steps: int) -> None:
+    schemas = _registry(tmp_path, provider=provider, max_steps=steps).tool_schemas()
     tools = {s["name"]: s for s in schemas}
     assert "defer_loading" not in tools["web__open"]
     assert "search_tools" not in tools

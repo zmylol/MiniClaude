@@ -54,6 +54,7 @@ async def test_background_tab_group(
     args = spawn.call_args.args
     env = spawn.call_args.kwargs["env"]
     assert env["ANTHROPIC_API_KEY"] == ""
+    assert env["OPENAI_API_KEY"] == ""
     assert not env.get("PLAYWRIGHT_MCP_USER_DATA_DIR")
     assert "--resume-session" not in args and env["PLAYWRIGHT_MCP_RESUME_SESSION"] == "0"
     assert not any(env.get(f"PLAYWRIGHT_MCP_{key}") for key in ("CDP_ENDPOINT", "CDP_HEADERS", "CONFIG"))

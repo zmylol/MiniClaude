@@ -319,6 +319,7 @@ async def test_manual_and_policy_boundaries(monkeypatch: pytest.MonkeyPatch) -> 
         ("bash", {"command": "sudo true"}),
         ("bash", {"command": "cat /etc/hosts"}),
         ("bash", {"command": "cat .env"}),
+        ("bash", {"command": "echo $OPENAI_API_KEY"}),
         ("bash", {"command": "curl -s https://example.org"}),
         ("read_file", {"path": ".env"}),
         ("write_file", {"path": "../out", "content": "no"}),

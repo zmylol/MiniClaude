@@ -111,14 +111,14 @@ Bash 退出码非零时，工具返回 `command_failed` 和退出码。超时、
 
 ### DeepSeek Flash 按需加载 MCP 工具
 
-使用 `ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic` 和
+使用 Anthropic 接口、`ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic` 和
 `MINI_LLM_DEFAULT_MODEL=deepseek-flash` 时，MiniClaude 自动为 MCP 工具启用
 [`defer_loading`](https://api-docs.deepseek.com/zh-cn/guides/tool_calls/)。每次请求仍发送完整工具定义，
 模型起初只看到内置工具和可搜索的 MCP 工具名。首次使用时，模型调用 `search_tools` 按名称或关键词
 加载最多 5 个匹配项。搜索只读本轮目录，实际执行仍需通过原有审批。会话压缩后可能需要重新搜索。
 
 当 `MINI_MAX_STEPS` 小于 3 或技能白名单未包含 `search_tools` 时，MiniClaude 直接提供允许的 MCP 工具。
-其他模型的加载方式保持不变。
+OpenAI 兼容接口直接提供允许的 MCP 工具。
 
 ### 使用 Playwright 操作网页
 
@@ -195,6 +195,10 @@ kill $(pgrep -f mini-core)
 host = "127.0.0.1"
 port = 7437
 
+[llm]
+provider = "anthropic"  # anthropic 或 openai
+# default_model = "claude-sonnet-4-6"
+
 [logging]
 level  = "INFO"
 file   = "~/.mini/logs/core.log"
@@ -214,6 +218,11 @@ cp .env.example .env
 | 变量                | 默认值                    | 说明                                       |
 | ------------------- | ------------------------- | ------------------------------------------ |
 | `MINI_CONFIG`     | `~/.mini/config.toml`   | 覆盖配置文件路径                           |
+| `MINI_LLM_PROVIDER` | `anthropic`            | `anthropic` 使用 Messages，`openai` 使用 Chat Completions |
+| `MINI_LLM_DEFAULT_MODEL` | 随接口选择 | Anthropic 默认 `claude-sonnet-4-6`，OpenAI 默认 `gpt-4.1-mini`。显式配置的模型优先 |
+| `ANTHROPIC_API_KEY` | 无 | 使用 Anthropic 接口时填写 |
+| `OPENAI_API_KEY` | 无 | 使用 OpenAI 兼容接口时填写对应服务的密钥 |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | 基础地址，程序会追加 `/chat/completions` |
 | `MINI_MAX_STEPS`  | `20`                    | 每次任务的模型决策轮数上限，含最终回答     |
 | `MINI_PERMISSION_REVIEWER` | `user`         | `user` 人工审批，`auto_review` 模型代审 |
 | `MINI_HOST`       | `127.0.0.1`             | TCP 监听地址                               |

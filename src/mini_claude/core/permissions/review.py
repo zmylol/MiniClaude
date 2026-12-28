@@ -30,7 +30,7 @@ deletion, security changes, uploads or external side effects.
 """
 _SENSITIVE = re.compile(
     r"(?:^|[/\s'\"=])(?:\.(?:env|ssh|aws|gnupg|netrc|npmrc|git|mini)\b|id_(?:rsa|ed25519)\b)"
-    r"|\.(?:pem|p12|key)\b|\b(?:ANTHROPIC_API_KEY|DEEPSEEK_API_KEY)\b", re.I,
+    r"|\.(?:pem|p12|key)\b|\b(?:ANTHROPIC|DEEPSEEK|OPENAI)_API_KEY\b", re.I,
 )
 # 这里只把明显不适合沙箱的操作交回用户。真正的读写与网络限制由 BashTool 执行。
 _MANUAL_SHELL = re.compile(

@@ -108,3 +108,43 @@ def test_invalid_permission_reviewer(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("MINI_PERMISSION_REVIEWER", "auto")
     with pytest.raises(SystemExit, match="MINI_PERMISSION_REVIEWER"):
         get_config()
+
+
+# 功能：默认使用 Anthropic，切换接口后仅在没有显式模型时选用对应的默认模型。
+# 设计：逐层覆盖接口，再将原默认模型显式写入 TOML，区分未配置与同名模型两种情况。
+def test_llm_provider_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "config.toml"
+    monkeypatch.setenv("MINI_CONFIG", str(path))
+    monkeypatch.delenv("MINI_LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("MINI_LLM_DEFAULT_MODEL", raising=False)
+    llm = get_config().llm
+    assert (llm.provider, llm.default_model) == ("anthropic", "claude-sonnet-4-6")
+
+    path.write_text('[llm]\nprovider = "openai"\n')
+    llm = get_config().llm
+    assert (llm.provider, llm.default_model) == ("openai", "gpt-4.1-mini")
+
+    monkeypatch.setenv("MINI_LLM_PROVIDER", "anthropic")
+    assert get_config().llm.default_model == "claude-sonnet-4-6"
+    path.write_text('[llm]\ndefault_model = "claude-sonnet-4-6"\n')
+    monkeypatch.setenv("MINI_LLM_PROVIDER", "openai")
+    llm = get_config().llm
+    assert (llm.provider, llm.default_model) == ("openai", "claude-sonnet-4-6")
+    monkeypatch.setenv("MINI_LLM_DEFAULT_MODEL", "local-model")
+    assert get_config().llm.default_model == "local-model"
+
+
+# 功能：拒绝无效接口名，并指出对应的配置项。
+# 设计：分别从环境变量和 TOML 传入非法值，避免静默使用其他接口。
+def test_invalid_llm_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "config.toml"
+    monkeypatch.setenv("MINI_CONFIG", str(path))
+    monkeypatch.setenv("MINI_LLM_PROVIDER", "unknown")
+    with pytest.raises(SystemExit, match="MINI_LLM_PROVIDER"):
+        get_config()
+    monkeypatch.delenv("MINI_LLM_PROVIDER")
+    path.write_text('[llm]\nprovider = 1\n')
+    with pytest.raises(SystemExit, match=r"llm\.provider"):
+        get_config()

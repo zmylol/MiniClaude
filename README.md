@@ -1,6 +1,6 @@
 # MiniClaude
 
-MiniClaude 是一个在终端中使用的 AI 助手，通过 Anthropic API 调用 Claude。你可以在 `mini-tui` 中连续对话、查看工具调用，并处理权限请求。本地守护进程 `mini-core` 负责任务执行，终端界面和命令行客户端 `mini` 通过 TCP 与它通信。
+MiniClaude 是一个在终端中使用的 AI 助手，支持 Anthropic 和 OpenAI 兼容的 Chat Completions 接口。你可以在 `mini-tui` 中连续对话、查看工具调用，并处理权限请求。本地守护进程 `mini-core` 负责任务执行，终端界面和命令行客户端 `mini` 通过 TCP 与它通信。
 
 ## 环境要求
 
@@ -27,7 +27,18 @@ uv sync
 cp .env.example .env
 ```
 
-打开 `.env`，取消 `ANTHROPIC_API_KEY` 所在行的注释，并将占位值替换为自己的 Anthropic API 密钥。守护进程启动时会读取这个值。
+打开 `.env`，默认使用 Anthropic，取消 `ANTHROPIC_API_KEY` 所在行的注释并填入密钥即可。
+
+使用 OpenAI 或兼容服务时，改用以下配置，无需 Anthropic 密钥。
+
+```dotenv
+MINI_LLM_PROVIDER=openai
+OPENAI_API_KEY=你的密钥
+MINI_LLM_DEFAULT_MODEL=gpt-4.1-mini
+OPENAI_BASE_URL=https://api.openai.com/v1
+```
+
+接入第三方服务时，将模型名和 `OPENAI_BASE_URL` 换成服务商提供的值。地址应包含服务要求的版本路径，例如 `https://example.com/v1`，程序会追加 `/chat/completions`。修改配置后重启 `mini-core`。
 
 在当前终端启动守护进程。
 

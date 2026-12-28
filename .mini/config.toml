@@ -21,6 +21,7 @@ allowed_tools = [
 
 [mcp.servers.env]
 ANTHROPIC_API_KEY = ""
+OPENAI_API_KEY = ""
 # 不接管同名旧组，也不继承其他 Playwright 客户端的连接或登录状态。
 PLAYWRIGHT_MCP_RESUME_SESSION = "0"
 PLAYWRIGHT_MCP_NO_TAB_GROUP = "0"
