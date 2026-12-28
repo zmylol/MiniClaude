@@ -4,7 +4,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from mini_claude.core.tools.base import BaseTool, ToolResult
+from mini_claude.core.tools.base import FileTool, ToolResult
 
 _MAX_DEPTH = 4
 _MAX_ENTRIES = 200
@@ -16,7 +16,7 @@ class ListDirParams(BaseModel):
     max_depth: int = Field(default=2, ge=1, le=_MAX_DEPTH)
 
 
-class ListDirTool(BaseTool):
+class ListDirTool(FileTool):
     params_model = ListDirParams
     name = "list_dir"
     description = (
@@ -46,10 +46,7 @@ class ListDirTool(BaseTool):
         path_str = p.path
         max_depth = p.max_depth
 
-        if ".." in Path(path_str).parts:
-            raise PermissionError(f"path traversal not allowed: {path_str}")
-
-        root = Path(path_str)
+        root = self._path(path_str)
         if not root.exists():
             raise FileNotFoundError(f"no such directory: {path_str}")
         if not root.is_dir():

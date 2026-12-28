@@ -160,6 +160,7 @@ class AgentLoop:
         session_id: str = "",
         background_tasks: BackgroundTaskRegistry | None = None,
         pause_progress: Callable[[], None] | None = None,
+        is_subagent: bool = False,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -170,6 +171,7 @@ class AgentLoop:
         self._session_id = session_id
         self._background_tasks = background_tasks
         self._pause_progress = pause_progress
+        self._is_subagent = is_subagent
 
     # 无论运行成功、出错或取消，都要在上报终态前等待后台任务退出。
     async def run(self, context: ExecutionContext) -> None:
@@ -199,9 +201,17 @@ class AgentLoop:
             "and explain what is done, what remains, and any blocker."
         )
         if background and self._registry.get("spawn_agent"):
+            system += "\n\n## Subagent coordination\n"
+            if not self._is_subagent:
+                system += (
+                    "Before editing, delegate complex coding goals with independent file groups "
+                    "in a Git project to one foreground spawn_agent(subagent_type='coordinator'). "
+                    "Provide the complete goal and constraints. It splits work between isolated "
+                    "parallel workers and reports what was applied. Do not edit those files "
+                    "yourself. Verify the result when possible. Handle simple tasks directly. "
+                )
             system += (
-                "\n\n## Subagent coordination\n"
-                "When delegating independent work, use run_in_background=true and continue. "
+                "For other independent work, use run_in_background=true and continue. "
                 "Use the foreground for immediate dependencies. Do not poll or invent busywork. "
                 "Call agent_result only after the harness sends a completion reminder for that "
                 "run_id. If only waiting remains, end this turn without a final answer or "

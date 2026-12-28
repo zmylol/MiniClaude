@@ -18,9 +18,9 @@ def test_builtin_planner_found() -> None:
     assert "read_file" in profile.allowed_tools or len(profile.allowed_tools) > 0
 
 
-# 功能：内建三种角色均可加载
+# 功能：内建角色均可加载
 # 设计：参数化测试所有内建角色名
-@pytest.mark.parametrize("role", ["planner", "executor", "reviewer"])
+@pytest.mark.parametrize("role", ["planner", "executor", "reviewer", "coordinator"])
 def test_all_builtin_roles_found(role: str) -> None:
     loader = AgentProfileLoader()
     profile = loader.load(role)

@@ -154,6 +154,8 @@ def assess(
         return Assessment(default, "在此目录执行简单只读命令", "read", str(read[0]))
     if tool_name in ("read_file", "list_dir", "write_file"):
         return _file_access(tool_name, Path(str(params.get("path", "."))), default)
+    if tool_name == "run_workers":
+        return Assessment(default, "启动独立工作树，整批成功且文件无冲突时自动写回当前工作区")
     if tool_name == "spawn_agent":
         name = str(params.get("subagent_type", ""))
         if re.fullmatch(r"[\w-]+", name):

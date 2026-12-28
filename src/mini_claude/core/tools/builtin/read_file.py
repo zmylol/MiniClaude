@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 from pydantic import BaseModel, ConfigDict
 
-from mini_claude.core.tools.base import BaseTool, ToolResult
+from mini_claude.core.tools.base import FileTool, ToolResult
 
 _MAX_BYTES = 512 * 1024  # 512 KB
 
@@ -14,7 +12,7 @@ class ReadFileParams(BaseModel):
     path: str
 
 
-class ReadFileTool(BaseTool):
+class ReadFileTool(FileTool):
     params_model = ReadFileParams
     name = "read_file"
     description = (
@@ -37,10 +35,7 @@ class ReadFileTool(BaseTool):
     async def invoke(self, params: dict[str, object]) -> ToolResult:
         path_str = ReadFileParams.model_validate(params).path
 
-        if ".." in Path(path_str).parts:
-            raise PermissionError(f"path traversal not allowed: {path_str}")
-
-        path = Path(path_str)
+        path = self._path(path_str)
         raw = path.read_bytes()  # raises FileNotFoundError if absent
         truncated = len(raw) > _MAX_BYTES
         text = raw[:_MAX_BYTES].decode("utf-8", errors="replace")

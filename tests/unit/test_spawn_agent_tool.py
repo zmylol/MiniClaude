@@ -240,3 +240,39 @@ async def test_foreground_publishes_started_event(tmp_path: Path) -> None:
     path = tmp_path / started[0].run_id / "events.jsonl"
     kinds = [json.loads(line)["type"] for line in path.read_text().splitlines()]
     assert (kinds[0], kinds[-1]) == ("subagent.started", "subagent.finished")
+
+
+@pytest.mark.parametrize("config", [
+    '[agent]\nallowed_tools=["bash","write_file","spawn_agent","run_workers"]',
+    "malformed = [",
+])
+# 功能：覆盖协调者配置也不能放宽运行时边界，配置损坏时禁止退回全工具默认角色。
+# 设计：分别模拟扩权和 TOML 解析失败，检查模型实际能见的工具或明确失败。
+async def test_coordinator_tool_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    agents = tmp_path / ".mini/agents"
+    agents.mkdir(parents=True)
+    (agents / "coordinator.toml").write_text(config)
+    provider = _make_provider()
+    tool, _, _ = _make_tool(tmp_path, provider)
+    result = await tool.invoke({
+        "description": "协调", "prompt": "拆解", "subagent_type": "coordinator",
+    })
+    if result.is_error:
+        assert config.startswith("malformed")
+        provider.chat.assert_not_awaited()
+    else:
+        assert [t["name"] for t in provider.chat.await_args.kwargs["tool_schemas"]] == ["run_workers"]
+
+
+# 功能：普通子任务可继续派生，但不会被要求调用仅主任务可用的 coordinator。
+# 设计：检查默认一级子任务收到的实际系统提示，同时保留原有后台提醒说明。
+async def test_nested_agent_does_not_offer_coordinator(tmp_path: Path) -> None:
+    provider = _make_provider()
+    tool, _, _ = _make_tool(tmp_path, provider)
+    await tool.invoke({"description": "分析", "prompt": "分析需求"})
+    system = provider.chat.await_args.kwargs["system"]
+    assert "coordinator" not in system
+    assert "agent_result" in system

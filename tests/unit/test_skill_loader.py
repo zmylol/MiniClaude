@@ -18,9 +18,9 @@ def test_builtin_skill_found() -> None:
     assert skill.system_prompt_template != ""
 
 
-# 功能：内建 init / summarize / orchestrate skill 均可找到
+# 功能：内建 init / review / summarize skill 均可找到
 # 设计：列举所有内建 skill 名，断言均能解析
-@pytest.mark.parametrize("name", ["init", "review", "summarize", "orchestrate"])
+@pytest.mark.parametrize("name", ["init", "review", "summarize"])
 def test_all_builtin_skills_found(name: str) -> None:
     loader = SkillLoader()
     skill = loader.resolve(name)

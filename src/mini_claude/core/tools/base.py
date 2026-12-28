@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, ClassVar
 
 from pydantic import BaseModel
@@ -35,3 +36,24 @@ class BaseTool(ABC):
     # 执行工具调用，返回结果或错误
     @abstractmethod
     async def invoke(self, params: dict[str, object]) -> ToolResult: ...
+
+
+class FileTool(BaseTool):
+    # 仅隔离任务绑定根目录，普通调用仍沿用原有的路径与审批规则。
+    def __init__(self, *, root: Path | None = None) -> None:
+        self._root = root
+
+    # 审批使用主工作区相对路径，执行时固定到独立工作树，不跟随链接或访问 Git 元数据。
+    def _path(self, name: str) -> Path:
+        path = Path(name)
+        if ".." in path.parts:
+            raise PermissionError(f"path traversal not allowed: {name}")
+        if self._root is None:
+            return path
+        target = self._root / path
+        if (
+            path.is_absolute() or any(part.casefold() == ".git" for part in path.parts)
+            or target.resolve() != target
+        ):
+            raise PermissionError(f"unsafe worktree path: {name}")
+        return target

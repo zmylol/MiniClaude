@@ -65,7 +65,7 @@ async def invoke_tool(
     tool_call: ToolCallBlock,
     bus: EventBus,
     run_id: str,
-    timeout: float = _DEFAULT_TIMEOUT,
+    timeout: float | None = None,
     *,
     permission_manager: PermissionManager | None = None,
     session_id: str = "",
@@ -136,14 +136,6 @@ async def invoke_tool(
                 session_id=session_id,
                 event_emitter=_emit_permission,
             )
-        except asyncio.CancelledError:
-            # 外层取消也要关闭已发出的审批卡，避免后续请求一直排队。
-            if requested and not terminal_sent:
-                await _publish_terminal(PermissionDeniedEvent(
-                    run_id=run_id, tool_use_id=tool_call.id, decision="cancelled", ts=_now(),
-                ))
-            raise
-        try:
             if allowed:
                 if decision not in ("auto_allow",):
                     await _publish_terminal(
@@ -172,12 +164,21 @@ async def invoke_tool(
                     elapsed(),
                 )
         except asyncio.CancelledError:
+            # 外层取消也要关闭已发出的审批卡和批次状态。
             if requested and not terminal_sent:
                 await _publish_terminal(PermissionDeniedEvent(
                     run_id=run_id, tool_use_id=tool_call.id, decision="cancelled", ts=_now(),
                 ))
+            if tool.name == "run_workers":
+                await _fail(bus, run_id, tool_call, "cancelled", "批次已取消", elapsed())
             raise
 
+    # 并行批次的每个 worker 已有独立步数和审批时限，外层只响应显式超时和取消。
+    batch = tool.name == "run_workers" or (
+        tool.name == "spawn_agent" and params.get("subagent_type") == "coordinator"
+    )
+    if timeout is None and not batch:
+        timeout = _DEFAULT_TIMEOUT
     attempt = 1
     while True:
         try:
@@ -197,6 +198,10 @@ async def invoke_tool(
                     invocation["_reviewed"] = True
             async with asyncio.timeout(timeout):
                 result = await tool.invoke(invocation)
+        except asyncio.CancelledError:
+            if tool.name == "run_workers":
+                await _fail(bus, run_id, tool_call, "cancelled", "批次已取消", elapsed())
+            raise
         except RetryableToolError as exc:
             failure = await _fail(
                 bus, run_id, tool_call, exc.error_type, str(exc), elapsed(), attempt=attempt,

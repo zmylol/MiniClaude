@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ConfigDict
 
 from mini_claude.core.agents.loader import AgentProfile, AgentProfileLoader
-from mini_claude.core.bus.events import SubagentFinishedEvent, SubagentStartedEvent
+from mini_claude.core.bus.events import (
+    SubagentFinishedEvent,
+    SubagentStartedEvent,
+    ToolCallFailedEvent,
+)
 from mini_claude.core.context import ExecutionContext
 from mini_claude.core.events.bus import EventBus, EventHandler
 from mini_claude.core.events.writer import EventWriter
@@ -87,7 +91,10 @@ class SpawnAgentTool(BaseTool):
             },
             "subagent_type": {
                 "type": "string",
-                "description": "Agent role profile (planner/executor/reviewer). Leave empty for default.",  # noqa: E501
+                "description": (
+                    "Agent role (planner/executor/reviewer). Only the root agent may choose "
+                    "coordinator for parallel coding across independent files in a Git repository."
+                ),
             },
         },
         "required": ["description", "prompt"],
@@ -121,8 +128,13 @@ class SpawnAgentTool(BaseTool):
 
     # 派生子 agent，前台时阻塞直到完成并返回结果，后台时立即返回 run_id
     async def invoke(self, params: dict[str, object]) -> ToolResult:
-        p = SpawnAgentParams.model_validate(params)
+        return await self.spawn(SpawnAgentParams.model_validate(params))
 
+    # 批量工作复用子任务的会话、审批和事件生命周期，工作树只能由运行时注入。
+    async def spawn(
+        self, p: SpawnAgentParams, *, worker_root: Path | None = None,
+        writable: set[str] | None = None,
+    ) -> ToolResult:
         if self._depth >= 2:
             return ToolResult(
                 content="Subagent nesting limit (2) reached; cannot spawn further subagents.",
@@ -133,6 +145,11 @@ class SpawnAgentTool(BaseTool):
         profile: AgentProfile | None = None
         if p.subagent_type:
             profile = _profile_loader.load(p.subagent_type)
+        if p.subagent_type == "coordinator" and (self._depth or profile is None):
+            return ToolResult(
+                "Coordinator requires a valid profile and a top-level parent.",
+                is_error=True, error_type="tool_error",
+            )
 
         child_run_id = new_run_id()
         child_context = ExecutionContext(
@@ -144,9 +161,16 @@ class SpawnAgentTool(BaseTool):
 
         child_bus = EventBus()
         observer = None if p.run_in_background else self._foreground_observer
+        write_failure: str | None = None
 
         # 只通知直接子任务的事件，避免嵌套的后台任务通过父总线影响主任务。
         async def _observe(event: BaseModel) -> None:
+            nonlocal write_failure
+            if (
+                worker_root is not None and isinstance(event, ToolCallFailedEvent)
+                and event.tool_name == "write_file"
+            ):
+                write_failure = event.error_message
             if observer is not None and getattr(event, "run_id", None) == child_run_id:
                 await observer(event)
 
@@ -155,7 +179,7 @@ class SpawnAgentTool(BaseTool):
 
         child_tasks = BackgroundTaskRegistry()
         child_registry = self._build_child_registry(
-            child_bus, child_run_id, profile, observer, child_tasks,
+            child_bus, child_run_id, profile, observer, child_tasks, worker_root, writable,
         )
         child_loop = AgentLoop(
             self._provider,
@@ -164,6 +188,7 @@ class SpawnAgentTool(BaseTool):
             permission_manager=self._permission_manager,
             session_id=self._session_id,
             background_tasks=child_tasks,
+            is_subagent=True,
         )
 
         # 前后台在真正启动后成对发布事件，异常或取消也要结束运行状态。
@@ -177,6 +202,9 @@ class SpawnAgentTool(BaseTool):
                         description=p.description, ts=_now(),
                     ))
                     await child_loop.run(child_context)
+                    if write_failure:
+                        child_context.mark_blocked()
+                        child_context.result = f"Worker write failed: {write_failure}"
                     status = child_context.status
                 finally:
                     await child_bus.publish(SubagentFinishedEvent(
@@ -206,29 +234,38 @@ class SpawnAgentTool(BaseTool):
         profile: AgentProfile | None,
         foreground_observer: EventHandler | None,
         child_tasks: BackgroundTaskRegistry,
+        worker_root: Path | None = None,
+        writable: set[str] | None = None,
     ) -> ToolRegistry:
         from mini_claude.core.task.manager import TaskManager
 
         allowed: set[str] | None = (
             set(profile.allowed_tools) if profile and profile.allowed_tools else None
         )
+        coordinator = profile is not None and profile.name == "coordinator"
+        if coordinator:
+            # 即使项目覆盖角色配置，协调者也不能获得编码或任意派生工具。
+            limit = {"read_file", "list_dir", "run_workers"}
+            allowed = limit if allowed is None else allowed & limit
 
         def _allowed(name: str) -> bool:
             return allowed is None or name in allowed
 
         registry = ToolRegistry()
-        _all_tools = [
-            ReadFileTool(),
-            BashTool(),
-            WriteFileTool(),
-            ListDirTool(),
-        ]
-        for t in _all_tools:
-            if _allowed(t.name):
-                registry.register(t)
+        for file_tool in [
+            ReadFileTool(root=worker_root),
+            WriteFileTool(root=worker_root, writable=writable),
+            ListDirTool(root=worker_root),
+        ]:
+            if _allowed(file_tool.name):
+                registry.register(file_tool)
+        # 文件归属无法约束任意 Shell 命令，worker 不提供命令执行或继续派生的入口。
+        if worker_root is not None:
+            return registry
 
         child_task_manager = TaskManager(self._runs_dir / child_run_id / ".tasks")
         for t in [
+            BashTool(),
             TaskCreateTool(child_task_manager),
             TaskUpdateTool(child_task_manager),
             TaskListTool(child_task_manager),
@@ -254,6 +291,10 @@ class SpawnAgentTool(BaseTool):
                 registry.register(nested)
             if _allowed("agent_result"):
                 registry.register(AgentResultTool(child_tasks))
+            if coordinator and _allowed("run_workers"):
+                from mini_claude.core.subagent.workers import RunWorkersTool
+
+                registry.register(RunWorkersTool(nested))
 
         return registry
 
