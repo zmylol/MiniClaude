@@ -306,6 +306,7 @@ class CoreApp:
         if self._mcp_manager is not None:
             await self._mcp_manager.stop_all()
         await server.stop()
+        await self._sessions.finish_memory_tasks()
         if self._trace is not None:
             await self._trace.stop()
 

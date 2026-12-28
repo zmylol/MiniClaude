@@ -106,10 +106,14 @@ async def test_window_read_approval_refresh_and_history(
     calls = tmp_path / "calls"
     calls.touch()
     request_bodies = []
+    memory_requests = []
 
-    # 由本次工具结果中实际收到的图片或拒绝标记决定回答。
+    # 单独记录无工具的记忆回顾，主回答由实际收到的图片或拒绝标记决定。
     def model(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
+        if not body.get("tools"):
+            memory_requests.append(body)
+            return _sse({"type": "text", "text": "{}"}, "end_turn")
         request_bodies.append(body)
         content = body["messages"][-1]["content"]
         if content[0]["type"] == "text":
@@ -152,6 +156,14 @@ async def test_window_read_approval_refresh_and_history(
                 assert history["messages"][-1]["content"] == [{"type": "text", "text": answer}]
                 if decision == "deny_once":
                     assert calls.read_text() == before
+    assert len(memory_requests) == 3
+    for review, answer in zip(memory_requests, ["black", "denied", "white"], strict=True):
+        message, = review["messages"]
+        assert message["role"] == "user"
+        turn = json.loads(message["content"])
+        assert (turn["user"], turn["assistant"]) == ("Read fixture window", answer)
+        assert "tool_result" not in message["content"]
+        assert BLACK not in message["content"] and WHITE not in message["content"]
     assert len(request_bodies) == 6
     assert all(b["model"] == "deepseek-flash" and b["stream"] for b in request_bodies)
     assert all(any(t["name"] == "read_window" for t in b["tools"]) for b in request_bodies)

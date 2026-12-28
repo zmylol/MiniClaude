@@ -19,6 +19,7 @@ from mini_claude.core.llm.base import LLMProvider
 from mini_claude.core.llm.provider import AnthropicProvider
 from mini_claude.core.loop import AgentLoop
 from mini_claude.core.mcp.server import McpServerManager
+from mini_claude.core.memory.auto import load_memory
 from mini_claude.core.memory.loader import load_context_file
 from mini_claude.core.permissions.manager import PermissionManager
 from mini_claude.core.progress import ProgressReporter
@@ -198,6 +199,7 @@ class AgentRunner:
             session_notes=notes,
             global_context=global_ctx,
             project_context=project_ctx,
+            auto_memory=await asyncio.to_thread(load_memory, goal),
             system_prompt_override=system_prompt_override,
         )
         async with EventWriter(run_path / "events.jsonl") as writer:
