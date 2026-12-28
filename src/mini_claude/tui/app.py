@@ -66,6 +66,12 @@ def _preview(s: str, n: int) -> str:
     return s[:n] + "…" if len(s) > n else s
 
 
+# 工具开始事件早于参数校验，只有合法的任务列表才显示数量。
+def _worker_summary(params: dict[str, Any]) -> str:
+    tasks = params.get("tasks")
+    return f"{len(tasks)} 个并行任务" if isinstance(tasks, list) else "run_workers"
+
+
 # 保留命令的换行和缩进，让终端控制符和不可见字符以转义文本出现。
 def _approval_text(value: str) -> str:
     return "".join(c if c.isprintable() or c in "\n\t" else repr(c)[1:-1] for c in value)
@@ -193,9 +199,13 @@ class ToolCallBlock(Widget):
             line.append("执行中  ", ACCENT)
         elif self._is_error:
             line.append("失败  ", ERROR)
+        elif self._tool_name == "run_workers":
+            line.append("已完成  ", SUCCESS)
         if self._model_approved:
             line.append("模型已批准  ", MUTED)
         label, key = self._TARGETS.get(self._tool_name, (self._tool_name, ""))
+        if self._tool_name == "run_workers":
+            label = _worker_summary(self._params)
         line.append(label, f"bold {TEXT}")
         if key:
             target = self._params.get(key, "." if self._tool_name == "list_dir" else "")
@@ -1176,9 +1186,11 @@ class MiniTuiApp(App[None]):
         if t.startswith("session.") and event.get("session_id") != self._session_id:
             return
         run_id = event.get("run_id", "")
-        # 子任务只更新自己的状态行。人工审批仍走完整的请求和响应流程。
+        # 子任务除自身状态行外，只展示协调者的并行批次和人工审批。
         if run_id in self._subagents and t != "subagent.finished":
-            if not t.startswith("permission.") or event.get("decision") == "model_allow":
+            batch = t.startswith("tool.call_") and event.get("tool_name") == "run_workers"
+            manual = t.startswith("permission.") and event.get("decision") != "model_allow"
+            if not (batch or manual):
                 return
 
         if t == "llm.model_selected":
@@ -1262,7 +1274,8 @@ class MiniTuiApp(App[None]):
         elif t == "tool.call_started":
             tool_use_id = str(event.get("tool_use_id", ""))
             tool_name = str(event.get("tool_name", ""))
-            self._usage_by_run[run_id].tools += 1
+            if run_id not in self._subagents:
+                self._usage_by_run[run_id].tools += 1
             if tool_name in ("spawn_agent", "agent_result"):
                 return
             params = event.get("params") or {}
@@ -1355,10 +1368,14 @@ class MiniTuiApp(App[None]):
                 if run_id in self._subagents:
                     details.append(param_preview)
                     param_preview = ""
-            elif params and (tool_name == "spawn_agent" or run_id in self._subagents):
+            elif params and (
+                tool_name in ("spawn_agent", "run_workers") or run_id in self._subagents
+            ):
                 details.append(json.dumps(params, ensure_ascii=False, indent=2))
                 if tool_name == "spawn_agent":
                     param_preview = _preview(" ".join(params.get("description", "").split()), 48)
+                elif tool_name == "run_workers":
+                    param_preview = _worker_summary(params)
             perm_block = PermissionBlock(
                 tool_use_id, tool_name, param_preview, event.get("choices"), "\n".join(details),
                 external=external,

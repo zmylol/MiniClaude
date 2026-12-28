@@ -451,6 +451,49 @@ async def test_spawn_approval_shows_full_parameters_only_while_pending() -> None
             assert "检查 依赖" in summary and "\n" not in summary and "完整末尾" not in summary
 
 
+# 功能：协调智能体的并行批次可见并更新整批状态，其他内部调用仍隐藏。
+# 设计：从子任务启动到结束分别模拟批次完成与失败，检查折叠摘要和主任务统计隔离。
+def test_coordinator_run_workers_summary() -> None:
+    for terminal, status in [("tool.call_finished", "已完成"), ("tool.call_failed", "失败")]:
+        app = MiniTuiApp("127.0.0.1", 0)
+        rows: list[Widget] = []
+        app._append = rows.append  # type: ignore[method-assign]
+        app._handle_event(dict(type="subagent.started", run_id="coordinator", parent_run_id="main"))
+        app._handle_event(dict(type="tool.call_started", run_id="coordinator", tool_name="read_file"))
+        batch = dict(run_id="coordinator", tool_name="run_workers", tool_use_id="batch")
+        params = {"tasks": [{"prompt": "任务一"}, {"prompt": "任务二"}]}
+        app._handle_event(dict(type="tool.call_started", params=params, **batch))
+        block, = [row for row in rows if isinstance(row, ToolCallBlock)]
+        assert block._summary().plain == "▸ 执行中  2 个并行任务"
+        app._handle_event(dict(type=terminal, **batch))
+        app._handle_event(dict(type="subagent.finished", run_id="coordinator", status="success"))
+        assert block._summary().plain == f"▸ {status}  2 个并行任务"
+        assert "coordinator" not in app._usage_by_run
+
+
+# 功能：并行任务审批展示所有任务的完整提示和文件范围，审批结束后只保留数量。
+# 设计：注入两个任务和截断预览，在真实审批卡上检查第二项的末尾及审批后单行摘要。
+async def test_run_workers_approval_shows_tasks_and_files() -> None:
+    app = MiniTuiApp("127.0.0.1", 0)
+    with patch.object(app, "_socket_loop", AsyncMock()):
+        async with app.run_test() as pilot:
+            tasks = [
+                dict(description="实现", prompt="编写功能", files=["src/a.py"]),
+                dict(description="测试", prompt="检查结果" * 30 + "[red]末尾", files=["tests/b.py"]),
+            ]
+            app._handle_event(dict(type="subagent.started", run_id="coordinator", parent_run_id="main"))
+            app._handle_event(dict(type="permission.requested", tool_name="run_workers", run_id="coordinator",
+                                   tool_use_id="batch", params={"tasks": tasks}, param_preview="预览…"))
+            await pilot.pause()
+            row = app.query_one("PermissionBlock.pending Static")
+            pending = row.render().plain
+            for task in tasks:
+                assert task["prompt"] in pending and task["files"][0] in pending
+            app._handle_event(dict(type="permission.granted", run_id="coordinator", tool_use_id="batch", decision="allow_once"))
+            summary = row.render().plain
+            assert "2 个并行任务" in summary and "\n" not in summary and "末尾" not in summary
+
+
 # 功能：子智能体内部工具隐藏后，人工审批仍能显示完整命令、响应按键并关闭。
 # 设计：通过真实审批键盘交互拒绝子任务命令，确认只有审批卡显示该命令。
 async def test_subagent_manual_approval_still_interactive() -> None:
